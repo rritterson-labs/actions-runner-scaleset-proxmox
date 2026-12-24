@@ -776,7 +776,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 	}()
 
 	if err := mgr.Adopt(leaderCtx); err != nil {
-		log.Warn("adopt: list-owned-vms failed; starting with empty pool", "scaleset", entry.Name, "err", err)
+		return fmt.Errorf("adopt workers for %s: %w", entry.Name, err)
 	}
 	health.MarkScalesetRecoveryDone(entry.Name)
 	health.MarkProxmoxOK()
@@ -889,7 +889,9 @@ func initScalesetStates(ctx context.Context, cfg *config.Config, log *slog.Logge
 	scStates := make(map[string]*scalesetState, len(cfg.Scalesets))
 	for _, s := range cfg.Scalesets {
 		vmPrefix := fmt.Sprintf("gh-runner-%s-", s.Name)
-		prov, err := provisioner.New(ctx, cfg.Proxmox, s.Name, vmPrefix, provisioner.Options{
+		pve := cfg.Proxmox
+		pve.VMIDRange = entryVMIDRange(s, cfg.Proxmox.VMIDRange)
+		prov, err := provisioner.New(ctx, pve, s.Name, vmPrefix, provisioner.Options{
 			CloneInflightTTL:     cfg.Pool.CloneInflightGrace.D(),
 			RecentlyDestroyedTTL: cfg.Pool.VMIDReuseCooldown.D() * 4,
 		}, log)

@@ -595,6 +595,12 @@ func (s *Store) AcquireHotInProfile(profile string, jobID int64, maxConcurrent, 
 // is applied when the current state is one of `from`. Used by
 // PromoteToRunning which accepts both Assigned→Running and Hot→Running.
 func (s *Store) UpdateStateIn(vmid int, from []State, to State, mutate func(*VM)) (bool, error) {
+	return s.UpdateStateInIf(vmid, from, to, nil, mutate)
+}
+
+// UpdateStateInIf checks a read-only predicate in the same write transaction
+// as the state transition, so VMID reuse cannot invalidate an identity check.
+func (s *Store) UpdateStateInIf(vmid int, from []State, to State, guard func(*VM) bool, mutate func(*VM)) (bool, error) {
 	allowed := make(map[State]struct{}, len(from))
 	for _, st := range from {
 		allowed[st] = struct{}{}
@@ -609,7 +615,7 @@ func (s *Store) UpdateStateIn(vmid int, from []State, to State, mutate func(*VM)
 		return false, nil
 	}
 	cur := raw.(*VM)
-	if _, ok := allowed[cur.State]; !ok {
+	if _, ok := allowed[cur.State]; !ok || (guard != nil && !guard(cur)) {
 		return false, nil
 	}
 	now := time.Now()

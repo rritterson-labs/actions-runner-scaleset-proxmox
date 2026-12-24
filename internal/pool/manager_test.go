@@ -19,6 +19,7 @@ import (
 
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/canary"
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/config"
+	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/ipam"
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/nodeselector"
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/observability"
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/provisioner"
@@ -28,7 +29,8 @@ import (
 // ---------- Fake Provisioner ----------
 
 type fakeProv struct {
-	mu sync.Mutex
+	occupied map[int]bool
+	mu       sync.Mutex
 
 	cloneErr   error
 	cloneDelay time.Duration
@@ -222,6 +224,9 @@ func (f *fakeProv) ReadJITConfig(_ context.Context, _ *provisioner.VM) ([]byte, 
 	return nil, nil
 }
 
+func (f *fakeProv) GuestInventory(ctx context.Context) (provisioner.GuestInventory, error) {
+	return provisioner.GuestInventory{Occupied: f.occupied}, nil
+}
 func (f *fakeProv) ListOwnedVMs(_ context.Context) ([]*provisioner.VM, error) {
 	return f.listOwnedRet, f.listErr
 }
@@ -452,9 +457,9 @@ func TestMarkRunning_AssignedToRunning(t *testing.T) {
 	seedHot(t, st, 1)
 	mgr := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
 
-	_, err := mgr.Acquire(context.Background(), 42, 0)
+	a, err := mgr.Acquire(context.Background(), 42, 0)
 	require.NoError(t, err)
-
+	require.NoError(t, mgr.SetRunnerID(context.Background(), a, 9999))
 	require.NoError(t, mgr.MarkRunning(context.Background(), 20000, 9999))
 	row, err := st.Get(20000)
 	require.NoError(t, err)
@@ -539,58 +544,33 @@ func TestReconcile_DoesNotShrinkBelowBurstTarget(t *testing.T) {
 	require.Empty(t, fp.destroys, "must not shrink while burst demand exceeds HotSize")
 }
 
-// TestPromoteToRunning_FromAssigned: the listener missed JobStarted but the
-// reconciler observed the runner as busy on GitHub. The catch-up must move
-// the row Assigned -> Running and stamp the runner+job IDs.
-func TestPromoteToRunning_FromAssigned(t *testing.T) {
+func TestPromoteToRunning_RequiresBoundAssignment(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	seedHot(t, st, 1)
 	mgr := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
-
-	_, err := mgr.Acquire(context.Background(), 0, 0)
-	require.NoError(t, err)
-
-	require.NoError(t, mgr.PromoteToRunning(context.Background(), 20000, 555, 9999))
-
-	row, err := st.Get(20000)
-	require.NoError(t, err)
-	require.Equal(t, store.StateRunning, row.State)
-	require.Equal(t, int64(555), row.RunnerID)
-	require.Equal(t, int64(9999), row.JobID)
-}
-
-// TestPromoteToRunning_FromHot covers the rarer race: GitHub assigned the
-// job before our local Hot -> Assigned ran.
-func TestPromoteToRunning_FromHot(t *testing.T) {
-	t.Parallel()
-	st := newTestStore(t)
-	seedHot(t, st, 1)
-	mgr := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
-
-	require.NoError(t, mgr.PromoteToRunning(context.Background(), 20000, 700, 0))
-
-	row, err := st.Get(20000)
-	require.NoError(t, err)
-	require.Equal(t, store.StateRunning, row.State)
-}
-
-// TestPromoteToRunning_NoopOnRunning: calling promote on a row already in
-// Running (duplicate signal) must be a clean no-op, not an error.
-func TestPromoteToRunning_NoopOnRunning(t *testing.T) {
-	t.Parallel()
-	st := newTestStore(t)
-	seedHot(t, st, 1)
-	mgr := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
-
-	_, err := mgr.Acquire(context.Background(), 0, 0)
-	require.NoError(t, err)
-	require.NoError(t, mgr.PromoteToRunning(context.Background(), 20000, 1, 1))
-	require.NoError(t, mgr.PromoteToRunning(context.Background(), 20000, 1, 1))
-
-	row, err := st.Get(20000)
-	require.NoError(t, err)
-	require.Equal(t, store.StateRunning, row.State)
+	ctx := t.Context()
+	snapshot := func() RowSnapshot {
+		rows, err := mgr.ListRows(ctx)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		return rows[0]
+	}
+	for _, state := range []store.State{store.StateHot, store.StateAssigned} {
+		if state == store.StateAssigned {
+			_, err := mgr.Acquire(ctx, 42, 0)
+			require.NoError(t, err)
+		}
+		require.NoError(t, mgr.PromoteToRunning(ctx, snapshot(), 701))
+		require.NoError(t, mgr.MarkJobCompleted(ctx, 20000, 701))
+		require.Equal(t, string(state), snapshot().State)
+	}
+	require.NoError(t, mgr.SetRunnerID(ctx, &VM{VMID: 20000, AssignedAt: snapshot().StateSince}, 702))
+	row := snapshot()
+	require.NoError(t, mgr.PromoteToRunning(ctx, row, 702))
+	require.NoError(t, mgr.PromoteToRunning(ctx, row, 702))
+	require.Equal(t, string(store.StateRunning), snapshot().State)
+	require.Equal(t, int64(42), snapshot().JobID)
 }
 
 // TestForceDestroy_FromAssigned simulates the production bug: a row
@@ -1205,7 +1185,7 @@ func TestAllocateVMID_AvoidsCollisions(t *testing.T) {
 	})
 
 	// 19999 is free, 20000 is used.
-	id, err := mgr.allocateVMID(context.Background())
+	id, err := mgr.allocateVMID(context.Background(), nil)
 	require.NoError(t, err)
 	require.Equal(t, 19999, id)
 
@@ -1218,7 +1198,7 @@ func TestAllocateVMID_AvoidsCollisions(t *testing.T) {
 		State:    store.StateWarm,
 	}))
 
-	id, err = mgr.allocateVMID(context.Background())
+	id, err = mgr.allocateVMID(context.Background(), nil)
 	require.NoError(t, err)
 	require.Equal(t, 20001, id)
 }
@@ -1236,7 +1216,7 @@ func TestAllocateVMID_HonorsCtxCancel(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel before calling
-	_, err := mgr.allocateVMID(ctx)
+	_, err := mgr.allocateVMID(ctx, nil)
 	require.Error(t, err)
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -1255,7 +1235,7 @@ func TestAllocateVMID_RangeExhausted(t *testing.T) {
 		State:    store.StateHot,
 	}))
 
-	_, err := mgr.allocateVMID(context.Background())
+	_, err := mgr.allocateVMID(context.Background(), nil)
 	require.Error(t, err)
 }
 
@@ -1644,13 +1624,7 @@ func TestAdopt_OfflineRunner_BecomesAssigned(t *testing.T) {
 	require.Equal(t, runnerID, row.RunnerID)
 }
 
-// TestAdopt_OneHungVMDoesNotBlockStartup: a per-VM PowerState that
-// hangs (one stuck Proxmox node) must not pin leader-plane Adopt for
-// the full HTTP client timeout. classifyAdoption wraps each call in
-// adoptPowerStateTimeoutPerVM and falls back to Hot on timeout —
-// keeping the gh.Reconciler's matrix able to reclassify on its next
-// tick.
-func TestAdopt_OneHungVMDoesNotBlockStartup(t *testing.T) {
+func TestAdopt_HungVMLookupIsBounded(t *testing.T) {
 	// Mutates the package-level adoptPowerStateTimeoutPerVM, which
 	// every other Adopt test in this file reads — keep this test
 	// serial so -race doesn't flag the unsynchronised var.
@@ -1670,28 +1644,15 @@ func TestAdopt_OneHungVMDoesNotBlockStartup(t *testing.T) {
 	mgr := newTestManager(t, st, fp, Config{})
 
 	start := time.Now()
-	require.NoError(t, mgr.Adopt(context.Background()))
+	require.Error(t, mgr.Adopt(t.Context()))
 	elapsed := time.Since(start)
 	require.Less(t, elapsed, 2*time.Second,
 		"Adopt took %s; one hung VM should be bounded by adoptPowerStateTimeoutPerVM", elapsed)
 
-	// Hung VM still got adopted, defaulting to Hot.
-	row, err := st.Get(10010)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State,
-		"power-state timeout must fall back to Hot, not skip the VM")
-	// Fast VM classified normally.
-	row, err = st.Get(10011)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State)
+	require.True(t, storeEmpty(t, st))
 }
 
-// TestAdopt_PowerQueryFailure_DefaultsToHot: when Proxmox PowerState
-// fails for a single VM, adopt defaults to Hot rather than Warm — Hot
-// keeps the row visible to the gh.Reconciler's matrix, which will
-// promote to Running if a runner does turn out to be busy. Warm would
-// hide the row from the matrix entirely.
-func TestAdopt_PowerQueryFailure_DefaultsToHot(t *testing.T) {
+func TestAdopt_PowerQueryFailure_BlocksStartup(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	fp := &fakeProv{
@@ -1700,19 +1661,11 @@ func TestAdopt_PowerQueryFailure_DefaultsToHot(t *testing.T) {
 	}
 	mgr := newTestManager(t, st, fp, Config{})
 
-	require.NoError(t, mgr.Adopt(context.Background()))
-
-	row, err := st.Get(10005)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State)
-	require.Equal(t, store.PoolKindHot, row.PoolKind)
+	require.Error(t, mgr.Adopt(t.Context()))
+	require.True(t, storeEmpty(t, st))
 }
 
-// TestAdopt_GitHubListFailure_FallsBackToPowerOnly: a whole-pass GitHub
-// API failure must NOT abort adoption — every VM is still classified
-// from its power state, and the gh.Reconciler's next tick will
-// reclassify Hot rows whose runners turn out to be busy.
-func TestAdopt_GitHubListFailure_FallsBackToPowerOnly(t *testing.T) {
+func TestAdopt_GitHubFailureThenBusyWorker(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	fp := &fakeProv{
@@ -1722,25 +1675,26 @@ func TestAdopt_GitHubListFailure_FallsBackToPowerOnly(t *testing.T) {
 		},
 		powerStateBy: map[int]string{10006: "running", 10007: "stopped"},
 	}
-	cfg := Config{RunnerLister: func(context.Context) (map[string]RunnerInfo, error) {
-		return nil, errors.New("github 503")
-	}}
-	mgr := newTestManager(t, st, fp, cfg)
-
-	require.NoError(t, mgr.Adopt(context.Background()))
-
-	hot, err := st.Get(10006)
+	available := false
+	mgr := newTestManager(t, st, fp, Config{RunnerLister: func(context.Context) (map[string]RunnerInfo, error) {
+		if !available {
+			return nil, errors.New("github 503")
+		}
+		return map[string]RunnerInfo{"gh-runner-test-10006": {ID: 702, Online: true, Busy: true}}, nil
+	}})
+	require.Error(t, mgr.Adopt(t.Context()))
+	require.True(t, storeEmpty(t, st))
+	available = true
+	require.NoError(t, mgr.Adopt(t.Context()))
+	row, err := st.Get(10006)
 	require.NoError(t, err)
-	require.Equal(t, store.StateHot, hot.State)
-
-	warm, err := st.Get(10007)
-	require.NoError(t, err)
-	require.Equal(t, store.StateWarm, warm.State)
+	require.Equal(t, store.StateRunning, row.State)
+	require.Equal(t, int64(702), row.RunnerID)
+	_, err = mgr.Acquire(t.Context(), 42, 0)
+	require.ErrorIs(t, err, ErrNoneAvailable)
+	require.Empty(t, fp.destroys)
 }
 
-// TestAdopt_NilRunnerLister_OK: a nil lister is treated as "GitHub
-// unavailable" — same behavior as a lister returning an error. Allows
-// callers to skip GitHub wiring entirely.
 func TestAdopt_NilRunnerLister_OK(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
@@ -2461,6 +2415,9 @@ func (p *panickyProv) InjectJITConfig(ctx context.Context, vm *provisioner.VM, j
 func (p *panickyProv) ReadJITConfig(ctx context.Context, vm *provisioner.VM) ([]byte, error) {
 	return p.inner.ReadJITConfig(ctx, vm)
 }
+func (p *panickyProv) GuestInventory(ctx context.Context) (provisioner.GuestInventory, error) {
+	return p.inner.GuestInventory(ctx)
+}
 func (p *panickyProv) ListOwnedVMs(ctx context.Context) ([]*provisioner.VM, error) {
 	return p.inner.ListOwnedVMs(ctx)
 }
@@ -2735,7 +2692,9 @@ func TestSetRunnerID_StampsRowField(t *testing.T) {
 	}))
 	mgr := newTestManager(t, st, &fakeProv{}, Config{})
 
-	require.NoError(t, mgr.SetRunnerID(context.Background(), 71020, 12345))
+	v, e := st.Get(71020)
+	require.NoError(t, e)
+	require.NoError(t, mgr.SetRunnerID(context.Background(), &VM{VMID: 71020, AssignedAt: v.StateSince}, 12345))
 
 	row, err := st.Get(71020)
 	require.NoError(t, err)
@@ -2743,15 +2702,12 @@ func TestSetRunnerID_StampsRowField(t *testing.T) {
 	require.Equal(t, store.StateAssigned, row.State, "state must not change")
 }
 
-// TestSetRunnerID_NoopOnMissingRow: a runner_id stamp for a vmid that
-// has already been destroyed (rare end-of-job race) must be a clean
-// no-op, not an error.
-func TestSetRunnerID_NoopOnMissingRow(t *testing.T) {
+func TestSetRunnerID_RejectsMissingRow(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	mgr := newTestManager(t, st, &fakeProv{}, Config{})
 
-	require.NoError(t, mgr.SetRunnerID(context.Background(), 99999, 42))
+	require.Error(t, mgr.SetRunnerID(context.Background(), &VM{VMID: 99999}, 42))
 }
 
 // TestDrain_CompletesNaturallyWhenWorkersFinish: when destroys finish on
@@ -2813,7 +2769,7 @@ func TestAllocateVMID_RespectsRecentlyDestroyedCooldown(t *testing.T) {
 	})
 
 	// First allocate skips 10000 because it's recently destroyed.
-	vmid, err := mgr.allocateVMID(context.Background())
+	vmid, err := mgr.allocateVMID(context.Background(), nil)
 	require.NoError(t, err)
 	require.Equal(t, 10001, vmid,
 		"allocateVMID must skip 10000 while it's in the cooldown window; reusing it would race with PVE-side teardown")
@@ -2824,7 +2780,7 @@ func TestAllocateVMID_RespectsRecentlyDestroyedCooldown(t *testing.T) {
 	delete(fp.recentlyDestroyedSet, 10000)
 	fp.mu.Unlock()
 
-	vmid, err = mgr.allocateVMID(context.Background())
+	vmid, err = mgr.allocateVMID(context.Background(), nil)
 	require.NoError(t, err)
 	require.Equal(t, 10000, vmid,
 		"after the cooldown expires, the freed VMID becomes eligible again")
@@ -2846,7 +2802,7 @@ func TestAllocateVMID_AllRangeRecentlyDestroyedReturnsError(t *testing.T) {
 		VMIDRange:         config.VMIDRange{Min: 10000, Max: 10002},
 		VMIDReuseCooldown: 30 * time.Second,
 	})
-	_, err := mgr.allocateVMID(context.Background())
+	_, err := mgr.allocateVMID(context.Background(), nil)
 	require.Error(t, err)
 }
 
@@ -3903,4 +3859,82 @@ func TestSweepStuckRows_RecyclingRowSelfHealsToDestroy(t *testing.T) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
 	require.Empty(t, fp.rollbacks, "the sweep must destroy, not retry the rollback")
+}
+
+func TestEventsRequireCurrentRegistration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := newTestStore(t)
+	seedHot(t, st, 1)
+	m := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
+	a, err := m.Acquire(ctx, 42, 0)
+	require.NoError(t, err)
+	const id = 20000
+	rows, err := m.ListRows(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.NoError(t, m.MarkJobCompleted(ctx, id, 702))
+	old := *a
+	old.AssignedAt = old.AssignedAt.Add(-time.Minute)
+	require.Error(t, m.SetRunnerID(ctx, &old, 701))
+	require.NoError(t, m.ReleaseUnbound(ctx, &old))
+	require.NoError(t, m.SetRunnerID(ctx, a, 702))
+	require.Error(t, m.SetRunnerID(ctx, a, 701))
+	require.NoError(t, m.DestroyObserved(ctx, rows[0], "stale snapshot"))
+	for _, state := range []store.State{store.StateAssigned, store.StateRunning} {
+		for _, old := range []int64{0, -1, 701} {
+			require.NoError(t, m.StampJobMetadata(ctx, id, JobMetadata{RunnerID: old, Org: "old"}))
+			require.NoError(t, m.MarkRunning(ctx, id, old))
+			require.NoError(t, m.PromoteToRunning(ctx, rows[0], old))
+			require.NoError(t, m.MarkJobCompleted(ctx, id, old))
+			v, err := st.Get(id)
+			require.NoError(t, err)
+			require.Equal(t, state, v.State)
+			require.Equal(t, int64(702), v.RunnerID)
+			require.Empty(t, v.Org)
+		}
+		require.NoError(t, m.MarkRunning(ctx, id, 702))
+	}
+	require.NoError(t, m.MarkJobCompleted(ctx, id, 702))
+	require.Eventually(t, func() bool { _, err := st.Get(id); return errors.Is(err, store.ErrNotFound) }, time.Second, time.Millisecond)
+}
+
+func TestAllocateVMID_SkipUnownedGuests(t *testing.T) {
+	t.Parallel()
+	fp := &fakeProv{occupied: map[int]bool{10000: true}}
+	addresses, err := ipam.NewStatic([]string{"192.0.2.1/24"})
+	require.NoError(t, err)
+	mgr := newTestManager(t, newTestStore(t), fp, Config{
+		VMIDRange: config.VMIDRange{Min: 10000, Max: 10001},
+		Profiles:  []ProfileSettings{{Name: defaultProfileName, HotSize: 1, IPAM: addresses}},
+	})
+	mgr.reconcileOnce(t.Context())
+	require.Eventually(t, func() bool {
+		fp.mu.Lock()
+		defer fp.mu.Unlock()
+		return len(fp.clones) == 1 && fp.clones[0].NewVMID == 10001 && fp.clones[0].IPConfig == "ip=192.0.2.1/24"
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestAdopt_UnknownPowerLeavesWholePoolUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"", "paused"} {
+		t.Run("power_"+state, func(t *testing.T) {
+			st := newTestStore(t)
+			fp := &fakeProv{
+				listOwnedRet: []*provisioner.VM{
+					{VMID: 10000, Node: "pve1", Name: "gh-runner-test-10000"},
+					{VMID: 10001, Node: "pve1", Name: "gh-runner-test-10001"},
+				},
+				powerStateBy: map[int]string{10000: "running", 10001: state},
+			}
+			mgr := newTestManager(t, st, fp, Config{RunnerLister: func(context.Context) (map[string]RunnerInfo, error) {
+				t.Error("unexpected runner lookup before validating all power states")
+				return map[string]RunnerInfo{}, nil
+			}})
+			require.ErrorContains(t, mgr.Adopt(t.Context()), "10001")
+			require.True(t, storeEmpty(t, st))
+			require.Empty(t, fp.destroys)
+		})
+	}
 }

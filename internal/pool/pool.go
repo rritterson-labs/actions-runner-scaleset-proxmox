@@ -92,10 +92,11 @@ func (s Stats) LiveWarm() int { return s.Warm }
 // VM is the pool's external view of a managed VM. It is intentionally
 // thin; the full state row lives in the ent store.
 type VM struct {
-	VMID    int
-	Node    string
-	Name    string
-	Profile string
+	VMID       int
+	Node       string
+	Name       string
+	Profile    string
+	AssignedAt time.Time
 }
 
 // RowSnapshot is the reconciler's view of a single VM row. It excludes
@@ -131,6 +132,7 @@ type RunnerInfo struct {
 // the method even when (e.g.) only a class is known. Repo is the
 // full "owner/repo" form for index alignment with quotas lookups.
 type JobMetadata struct {
+	RunnerID      int64
 	Org           string
 	Repo          string
 	PriorityClass string
@@ -141,9 +143,8 @@ type JobMetadata struct {
 // by runner name (which is also the VM name). Used by both the gh
 // reconciler's polling loop and the leader's one-shot Adopt pass.
 //
-// Implementations MUST be safe for concurrent calls. A nil lister is
-// allowed — Adopt treats it as "GitHub unavailable" and falls back to
-// power-state-only classification.
+// Implementations must be safe for concurrent calls. Nil disables GitHub
+// lookup for callers without a GitHub integration.
 type RunnerLister func(ctx context.Context) (map[string]RunnerInfo, error)
 
 // Manager is the entry point for the rest of the orchestrator.
@@ -182,9 +183,9 @@ type Manager interface {
 	// GenerateJitRunnerConfig returns so a sub-15s job that completes
 	// before the gh.Reconciler observes the runner still has a
 	// runner_id available for OnRunnerOrphaned to deregister.
-	// Idempotent — a no-op if the row is missing or already has the
-	// same id.
-	SetRunnerID(ctx context.Context, vmid int, runnerID int64) error
+	// Refuse missing, non-assigned, and differently bound rows.
+	SetRunnerID(ctx context.Context, assignment *VM, runnerID int64) error
+	ReleaseUnbound(ctx context.Context, assignment *VM) error
 
 	// StampJobMetadata records per-job metadata (org, repo,
 	// priority class) on the row without changing state. Called
@@ -195,16 +196,16 @@ type Manager interface {
 	// no-op.
 	StampJobMetadata(ctx context.Context, vmid int, meta JobMetadata) error
 
-	// MarkCompleted transitions a VM out of Running, queues it for
-	// destruction, and signals a refill. Called from HandleJobCompleted.
+	// MarkCompleted releases a worker during local cleanup, including before mint.
 	MarkCompleted(ctx context.Context, vmid int) error
+	// MarkJobCompleted releases only the registration identified by the listener.
+	MarkJobCompleted(ctx context.Context, vmid int, runnerID int64) error
 
-	// PromoteToRunning is the reconciler-side equivalent of MarkRunning:
-	// when GitHub reports a runner as busy but our DB still shows the row
-	// as Assigned (because the listener-side JobStarted was lost), this
-	// catches us up. Also accepts Hot → Running for the case where a job
-	// got assigned before we even saw the transition. Idempotent.
-	PromoteToRunning(ctx context.Context, vmid int, runnerID, jobID int64) error
+	// PromoteToRunning catches up a missed start for an already bound assignment.
+	PromoteToRunning(ctx context.Context, row RowSnapshot, runnerID int64) error
+
+	// DestroyObserved discards stale decisions from the GitHub reconciler.
+	DestroyObserved(ctx context.Context, row RowSnapshot, reason string) error
 
 	// ForceDestroy unconditionally transitions a row to Draining and
 	// kicks destruction. Reason is logged for forensics — typical
@@ -238,15 +239,8 @@ type Manager interface {
 	// Provisioner.ListOwnedVMs, it queries the VM's Proxmox power state
 	// and (when a RunnerLister is wired) the corresponding GitHub
 	// runner, then inserts a row with the best-inferred PoolKind, State,
-	// and RunnerID. The continuous gh.Reconciler matrix converges any
-	// approximations on its next tick. Must be called before Run.
-	//
-	// Adopt is best-effort by design: a transient Proxmox or GitHub API
-	// blip skips an individual VM (logged at warn) rather than aborting
-	// leader startup. Returns a non-nil error only when ListOwnedVMs
-	// itself fails — the caller is expected to log it and continue with
-	// an empty pool (the orphan-sweep in gh.Reconciler will reap any
-	// stranded VMs once the API recovers).
+	// and RunnerID. Failed runner or power lookups block leader startup
+	// so a live worker is never offered as idle on an API error.
 	Adopt(ctx context.Context) error
 
 	// Run is the reconcile loop. Blocks until ctx is cancelled, then

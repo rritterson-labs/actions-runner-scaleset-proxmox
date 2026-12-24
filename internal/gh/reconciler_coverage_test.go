@@ -107,10 +107,8 @@ func (c *churnManager) ListRows(context.Context) ([]pool.RowSnapshot, error) {
 // the snapshot-vs-sweep interleave (#358): a runner whose matching store
 // row is present in one Tick's ListRows snapshot but absent in the next
 // must be reaped EXACTLY ONCE once its orphan grace elapses, and the churn
-// must never spuriously bump github_errors. Within a single Tick the
-// snapshot is frozen (ListRows is read once and shared by applyMatrix and
-// cleanupOrphanRunners), so the churn window is the tick boundary — this
-// test drives a present→absent transition across ticks and asserts the
+// must never spuriously bump github_errors. The two reads per tick
+// bracket the GitHub listing. This test checks that the
 // removal decision is stable and error-free.
 func TestReconcile_RowChurnAcrossTicks_NoDuplicateRemovalNoPhantomErrors(t *testing.T) {
 	t.Parallel()
@@ -143,6 +141,7 @@ func TestReconcile_RowChurnAcrossTicks_NoDuplicateRemovalNoPhantomErrors(t *test
 		fakeManager: &fakeManager{},
 		snapshots: [][]pool.RowSnapshot{
 			// Tick 1: the row exists and matches the runner → not an orphan.
+			{{VMID: 1, Name: "gh-runner-test-1", State: "hot", StateSince: time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC)}},
 			{{VMID: 1, Name: "gh-runner-test-1", State: "hot", StateSince: time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC)}},
 			// Tick 2+: the row is gone → the runner is now an orphan.
 			nil,

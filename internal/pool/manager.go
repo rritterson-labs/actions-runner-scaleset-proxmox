@@ -187,12 +187,7 @@ type Config struct {
 	// free to be returned in place of the node being probed.
 	Nodes []string
 
-	// RunnerLister is consulted by Adopt to classify owner-tagged
-	// Proxmox VMs more precisely: a VM whose runner is busy on GitHub
-	// is adopted directly as Running with the right RunnerID, skipping
-	// the Hot → reconcile → promote round-trip the gh.Reconciler would
-	// otherwise do. Nil is OK — Adopt falls back to power-state-only
-	// classification (the gh.Reconciler's first tick converges anyway).
+	// Production always supplies a lister. A failed request blocks adoption.
 	RunnerLister RunnerLister
 }
 
@@ -754,7 +749,7 @@ func (m *manager) Acquire(ctx context.Context, jobID int64, maxBusy int) (*VM, e
 		attribute.String("vm.node", row.Node),
 	)
 	m.SignalRefill()
-	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: row.Profile}, nil
+	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: row.Profile, AssignedAt: row.StateSince}, nil
 }
 
 // AcquireForProfile is the profile-aware variant of Acquire. An
@@ -800,7 +795,16 @@ func (m *manager) AcquireForProfile(ctx context.Context, jobID int64, profile st
 		attribute.String("vm.node", row.Node),
 	)
 	m.signalProfileRefill(resolved)
-	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: resolved}, nil
+	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: resolved, AssignedAt: row.StateSince}, nil
+}
+
+func (a *VM) unbound(v *store.VM) bool {
+	return v.State == store.StateAssigned && v.RunnerID == 0 && !a.AssignedAt.IsZero() && a.AssignedAt.Equal(v.StateSince)
+}
+
+// ReleaseUnbound handles cancellation or failure before a runner ID is known.
+func (m *manager) ReleaseUnbound(_ context.Context, a *VM) error {
+	return m.markCompleted(a.VMID, a.unbound)
 }
 
 // SetRunnerID stamps RunnerID on the row without changing state. Used by
@@ -808,18 +812,20 @@ func (m *manager) AcquireForProfile(ctx context.Context, jobID int64, profile st
 // id before any job/runner-side transition has a chance to fire — closes
 // the race where a sub-15s job completes before MarkRunning/PromoteToRunning
 // runs and OnRunnerOrphaned then leaks the GitHub registration.
-func (m *manager) SetRunnerID(_ context.Context, vmid int, runnerID int64) error {
+func (m *manager) SetRunnerID(_ context.Context, a *VM, runnerID int64) error {
 	if runnerID <= 0 {
-		return nil
+		return fmt.Errorf("invalid runner id %d", runnerID)
 	}
-	_, err := m.store.Update(vmid, func(v *store.VM) {
-		v.RunnerID = runnerID
+	row, err := m.store.Update(a.VMID, func(v *store.VM) {
+		if a.unbound(v) {
+			v.RunnerID = runnerID
+		}
 	})
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("set runner id: %w", err)
+	}
+	if row.RunnerID != runnerID || row.State != store.StateAssigned || !a.AssignedAt.Equal(row.StateSince) {
+		return fmt.Errorf("vm %d no longer awaiting this registration", a.VMID)
 	}
 	return nil
 }
@@ -834,6 +840,9 @@ func (m *manager) StampJobMetadata(_ context.Context, vmid int, meta JobMetadata
 		return nil
 	}
 	_, err := m.store.Update(vmid, func(v *store.VM) {
+		if meta.RunnerID <= 0 || v.RunnerID != meta.RunnerID || (v.State != store.StateAssigned && v.State != store.StateRunning) {
+			return
+		}
 		if meta.Org != "" {
 			v.Org = meta.Org
 		}
@@ -853,11 +862,10 @@ func (m *manager) StampJobMetadata(_ context.Context, vmid int, meta JobMetadata
 	return nil
 }
 
-// MarkRunning transitions Assigned → Running and stamps the runner ID.
+// MarkRunning transitions Assigned → Running only for the minted registration.
 func (m *manager) MarkRunning(_ context.Context, vmid int, runnerID int64) error {
-	ok, err := m.store.UpdateState(vmid, store.StateAssigned, store.StateRunning, func(v *store.VM) {
-		v.RunnerID = runnerID
-	})
+	ok, err := m.store.UpdateStateInIf(vmid, []store.State{store.StateAssigned}, store.StateRunning,
+		func(v *store.VM) bool { return runnerID > 0 && v.RunnerID == runnerID }, nil)
 	if err != nil {
 		return fmt.Errorf("mark running: %w", err)
 	}
@@ -868,29 +876,18 @@ func (m *manager) MarkRunning(_ context.Context, vmid int, runnerID int64) error
 	return nil
 }
 
-// PromoteToRunning catches up a row to Running when the listener-side
-// JobStarted callback was lost. Accepts both Assigned → Running (the
-// common case) and Hot → Running (the rare case where GitHub assigned a
-// job before we even observed the assignment). A row already past Running
-// is left alone — this method is idempotent.
-func (m *manager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID int64) error {
-	ok, err := m.store.UpdateStateIn(vmid,
-		[]store.State{store.StateAssigned, store.StateHot},
-		store.StateRunning,
-		func(v *store.VM) {
-			v.RunnerID = runnerID
-			if jobID != 0 {
-				v.JobID = jobID
-			}
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("promote to running: %w", err)
+func (row RowSnapshot) matches(v *store.VM) bool {
+	return v.RunnerID == row.RunnerID && string(v.State) == row.State &&
+		v.StateSince.Equal(row.StateSince) && v.CreatedAt.Equal(row.CreatedAt)
+}
+
+// A busy registration observed by name cannot establish ownership on its own.
+func (m *manager) PromoteToRunning(_ context.Context, row RowSnapshot, runnerID int64) error {
+	if runnerID <= 0 || runnerID != row.RunnerID {
+		return nil
 	}
-	if !ok {
-		m.log.Debug("promote to running: no state change applied", "vmid", vmid)
-	}
-	return nil
+	_, err := m.store.UpdateStateInIf(row.VMID, []store.State{store.StateAssigned}, store.StateRunning, row.matches, nil)
+	return err
 }
 
 // ForceDestroy unconditionally transitions a row to Draining and kicks
@@ -905,6 +902,15 @@ func (m *manager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID 
 // so we don't double-call prov.Destroy or burn duplicate Proxmox /
 // GitHub API budget.
 func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error {
+	return m.forceDestroy(vmid, reason, nil)
+}
+
+// DestroyObserved limits a delayed reconciliation decision to the same assignment.
+func (m *manager) DestroyObserved(_ context.Context, row RowSnapshot, reason string) error {
+	return m.forceDestroy(row.VMID, reason, row.matches)
+}
+
+func (m *manager) forceDestroy(vmid int, reason string, matches func(*store.VM) bool) error {
 	from := []store.State{
 		store.StateProvisioning,
 		store.StateWarm,
@@ -916,7 +922,7 @@ func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error
 		store.StatePoison,
 	}
 	var node, profile string
-	ok, err := m.store.UpdateStateIn(vmid, from, store.StateDraining, func(v *store.VM) {
+	ok, err := m.store.UpdateStateInIf(vmid, from, store.StateDraining, matches, func(v *store.VM) {
 		node = v.Node
 		profile = v.Profile
 	})
@@ -1037,12 +1043,28 @@ func (m *manager) ListRows(_ context.Context) ([]RowSnapshot, error) {
 // no-op return (the existing rollback/destroy goroutine handles
 // cleanup).
 func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
+	return m.markCompleted(vmid, nil)
+}
+
+// MarkJobCompleted handles untrusted listener events. Internal cleanup can
+// also run before a JIT registration exists and uses MarkCompleted instead.
+func (m *manager) MarkJobCompleted(_ context.Context, vmid int, runnerID int64) error {
+	if runnerID <= 0 {
+		return nil
+	}
+	return m.markCompleted(vmid, func(v *store.VM) bool { return v.RunnerID == runnerID })
+}
+
+func (m *manager) markCompleted(vmid int, matches func(*store.VM) bool) error {
 	target, err := m.store.Get(vmid)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil // already gone
 		}
 		return fmt.Errorf("mark completed: lookup: %w", err)
+	}
+	if matches != nil && !matches(target) {
+		return nil
 	}
 	switch target.State {
 	case store.StateAssigned, store.StateRunning:
@@ -1068,9 +1090,9 @@ func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
 		// CAS Assigned/Running → Recycling inside one txn so a
 		// concurrent ForceDestroy can't revert us; the rollback worker
 		// owns the row from here.
-		ok, err := m.store.UpdateStateIn(vmid,
+		ok, err := m.store.UpdateStateInIf(vmid,
 			[]store.State{store.StateAssigned, store.StateRunning},
-			store.StateRecycling,
+			store.StateRecycling, matches,
 			func(v *store.VM) { v.StateSince = time.Now() },
 		)
 		if err != nil {
@@ -1084,9 +1106,9 @@ func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
 	}
 	// CAS Assigned/Running → Draining inside one txn so a concurrent
 	// ForceDestroy can't revert us.
-	ok, err := m.store.UpdateStateIn(vmid,
+	ok, err := m.store.UpdateStateInIf(vmid,
 		[]store.State{store.StateAssigned, store.StateRunning},
-		store.StateDraining,
+		store.StateDraining, matches,
 		func(v *store.VM) { v.StateSince = time.Now() },
 	)
 	if err != nil {
@@ -1132,8 +1154,6 @@ func (m *manager) shouldRecycle(row *store.VM) bool {
 	return time.Since(row.CreatedAt) < maxAge
 }
 
-// Recover reconciles the (empty) in-memory store against Proxmox reality
-// on startup. With no persistent state to load, this collapses to
 // Adopt seeds the in-memory store from Proxmox + GitHub observations
 // for every owner-tagged VM the previous leader (or this process's
 // prior incarnation) left behind. The classification matrix is:
@@ -1143,18 +1163,9 @@ func (m *manager) shouldRecycle(row *store.VM) bool {
 //	power=running, runner busy             → Running  / PoolKindHot (with RunnerID)
 //	power=running, runner online & idle    → Assigned / PoolKindHot (with RunnerID)
 //	power=running, runner offline          → Assigned / PoolKindHot (with RunnerID)
-//	power query failed                     → Hot    / PoolKindHot (safe fallback)
 //
-// The gh.Reconciler's matrix converges any misclassifications on its
-// next tick (Hot+busy → promote to Running, Assigned/Running grace
-// timers, etc.), so adoption only needs to be approximately right.
-//
-// Best-effort by design: a per-VM PowerState or store.Insert failure
-// is logged and the loop continues. The whole-pass error is returned
-// only when ListOwnedVMs itself fails — Proxmox is unreachable, no
-// classification is possible. The caller (app.runLeaderPlane) logs
-// and continues with an empty pool; the orphan-sweep in gh.Reconciler
-// will reap any stranded VMs once Proxmox recovers.
+// Verify all power states and the runner listing before making any
+// inherited worker available. An unknown worker may have a live job.
 //
 // JobID is intentionally left 0: we don't know which GitHub job an
 // in-flight runner is executing, and the power-poller / reconciler
@@ -1165,30 +1176,37 @@ func (m *manager) Adopt(ctx context.Context) error {
 		return fmt.Errorf("adopt: list owned vms: %w", err)
 	}
 
-	// Best-effort GitHub runner snapshot. A whole-pass failure here is
-	// non-fatal: power-state-only classification still preserves every
-	// inherited VM; the next gh.Reconciler tick reclassifies Hot rows
-	// whose runners turn out to be busy.
+	if len(pmoxVMs) == 0 {
+		return nil
+	}
+	powers := make([]string, len(pmoxVMs))
+	for i, pv := range pmoxVMs {
+		vmCtx, cancel := context.WithTimeout(ctx, adoptPowerStateTimeoutPerVM)
+		power, err := m.prov.PowerState(vmCtx, pv)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("adopt: power for vm %d: %w", pv.VMID, err)
+		}
+		if power != "running" && power != "stopped" {
+			return fmt.Errorf("adopt: uncertain power for vm %d: %q", pv.VMID, power)
+		}
+		powers[i] = power
+	}
 	var runners map[string]RunnerInfo
 	if m.cfg.RunnerLister != nil {
 		runners, err = m.cfg.RunnerLister(ctx)
 		if err != nil {
-			m.log.Warn("adopt: github runner list failed; classifying by power-state only", "err", err)
-			runners = nil
+			return fmt.Errorf("adopt: list runners: %w", err)
 		}
 	}
-
-	for _, pv := range pmoxVMs {
-		m.adoptOne(ctx, pv, runners)
+	for i, pv := range pmoxVMs {
+		m.adoptOne(pv, runners, powers[i])
 	}
 	return nil
 }
 
-// adoptOne classifies a single inherited VM and inserts it into the
-// store. Extracted so the per-VM error paths can `return` cleanly
-// without leaking the loop control structure into the classification.
-func (m *manager) adoptOne(ctx context.Context, pv *provisioner.VM, runners map[string]RunnerInfo) {
-	state, kind, runnerID := m.classifyAdoption(ctx, pv, runners)
+func (m *manager) adoptOne(pv *provisioner.VM, runners map[string]RunnerInfo, power string) {
+	state, kind, runnerID := classifyAdoption(power, pv, runners)
 	// Route the adopted VM into a known profile. An unrecognised
 	// profile name (operator removed a profile config but VMs from
 	// it still exist on Proxmox) is force-routed to the default
@@ -1299,26 +1317,7 @@ var adoptionMatrix = map[adoptionKey]adoptionClass{
 	{powerRunning: true, runnerPresent: true, runnerBusy: true}: {store.StateRunning, store.PoolKindHot, true},
 }
 
-// classifyAdoption picks (State, PoolKind, RunnerID) for one inherited
-// VM from observable Proxmox power state and the GitHub runner snapshot
-// (which may be nil when GitHub was unreachable).
-//
-// The PowerState query failure path defaults to Hot (NOT Warm) so the
-// reconciler's hot+busy → promote-to-Running rule can recover any
-// in-flight job if a runner does turn out to be registered. Defaulting
-// to Warm would hide the VM from the reconciler's matrix entirely.
-func (m *manager) classifyAdoption(ctx context.Context, pv *provisioner.VM, runners map[string]RunnerInfo) (store.State, store.PoolKind, int64) {
-	// Per-VM timeout so one stuck node doesn't pin the leader-plane
-	// startup. The default-to-hot fallback below absorbs the timeout
-	// cleanly — the gh.Reconciler reclassifies on its first tick.
-	vmCtx, cancel := context.WithTimeout(ctx, adoptPowerStateTimeoutPerVM)
-	defer cancel()
-	power, err := m.prov.PowerState(vmCtx, pv)
-	if err != nil {
-		m.log.Warn("adopt: power-state query failed; defaulting to hot",
-			"vmid", pv.VMID, "node", pv.Node, "err", err)
-		return store.StateHot, store.PoolKindHot, 0
-	}
+func classifyAdoption(power string, pv *provisioner.VM, runners map[string]RunnerInfo) (store.State, store.PoolKind, int64) {
 	gr, present := runners[pv.Name]
 	key := adoptionKey{
 		powerRunning:  power == "running",
@@ -2408,10 +2407,14 @@ func (m *manager) prepareClone(profile string, kind store.PoolKind, poweredOn bo
 // happen outside the lock. The defer guarantees release even on
 // panic, which would otherwise wedge every subsequent clone.
 func (m *manager) allocateVMIDAndInsertRow(ctx context.Context, ps *profileState, kind store.PoolKind, node string) (vmid int, name string, templateVMID int, templateClass string, err error) {
+	inventory, err := m.prov.GuestInventory(ctx)
+	if err != nil {
+		return 0, "", 0, "", fmt.Errorf("guest inventory: %w", err)
+	}
 	m.allocMu.Lock()
 	defer m.allocMu.Unlock()
 
-	vmid, err = m.allocateVMID(ctx)
+	vmid, err = m.allocateVMID(ctx, inventory.Occupied)
 	if err != nil {
 		return 0, "", 0, "", fmt.Errorf("allocate vmid: %w", err)
 	}
@@ -2975,7 +2978,7 @@ func metricsProfile(profile string) string {
 // Honours ctx — a cancelled drain (or any other ctx cancellation) is
 // observed at the start of each iteration so a wide range with many
 // recently-destroyed VMIDs can't pin a draining caller.
-func (m *manager) allocateVMID(ctx context.Context) (int, error) {
+func (m *manager) allocateVMID(ctx context.Context, occupied map[int]bool) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -2987,7 +2990,7 @@ func (m *manager) allocateVMID(ctx context.Context) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if _, taken := used[id]; taken {
+		if _, taken := used[id]; taken || occupied[id] {
 			continue
 		}
 		if m.prov.IsRecentlyDestroyed(id, m.cfg.VMIDReuseCooldown) {

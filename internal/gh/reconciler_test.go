@@ -114,13 +114,16 @@ func (f *fakeManager) ListRows(_ context.Context) ([]pool.RowSnapshot, error) {
 	return out, nil
 }
 
-func (f *fakeManager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID int64) error {
+func (f *fakeManager) PromoteToRunning(_ context.Context, row pool.RowSnapshot, runnerID int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.promoteCalls = append(f.promoteCalls, promoteCall{vmid, runnerID, jobID})
+	f.promoteCalls = append(f.promoteCalls, promoteCall{row.VMID, runnerID, row.JobID})
 	return f.promoteErr
 }
 
+func (f *fakeManager) DestroyObserved(ctx context.Context, row pool.RowSnapshot, reason string) error {
+	return f.ForceDestroy(ctx, row.VMID, reason)
+}
 func (f *fakeManager) ForceDestroy(_ context.Context, vmid int, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -140,14 +143,20 @@ func (f *fakeManager) StampJobMetadata(context.Context, int, pool.JobMetadata) e
 	return nil
 }
 func (f *fakeManager) MarkRunning(context.Context, int, int64) error { return nil }
-func (f *fakeManager) SetRunnerID(context.Context, int, int64) error { return nil }
-func (f *fakeManager) MarkCompleted(context.Context, int) error      { return nil }
-func (f *fakeManager) Stats(context.Context) (pool.Stats, error)     { return pool.Stats{}, nil }
-func (f *fakeManager) Adopt(context.Context) error                   { return nil }
-func (f *fakeManager) Run(context.Context) error                     { return nil }
-func (f *fakeManager) SignalRefill()                                 {}
-func (f *fakeManager) SetDesiredCount(int)                           {}
-func (f *fakeManager) SetTargetSizes(string, int, int) error         { return nil }
+func (f *fakeManager) ReleaseUnbound(ctx context.Context, a *pool.VM) error {
+	return f.MarkCompleted(ctx, a.VMID)
+}
+func (f *fakeManager) SetRunnerID(context.Context, *pool.VM, int64) error { return nil }
+func (f *fakeManager) MarkJobCompleted(ctx context.Context, vmid int, _ int64) error {
+	return f.MarkCompleted(ctx, vmid)
+}
+func (f *fakeManager) MarkCompleted(context.Context, int) error  { return nil }
+func (f *fakeManager) Stats(context.Context) (pool.Stats, error) { return pool.Stats{}, nil }
+func (f *fakeManager) Adopt(context.Context) error               { return nil }
+func (f *fakeManager) Run(context.Context) error                 { return nil }
+func (f *fakeManager) SignalRefill()                             {}
+func (f *fakeManager) SetDesiredCount(int)                       {}
+func (f *fakeManager) SetTargetSizes(string, int, int) error     { return nil }
 
 // stubProv satisfies provisioner.Provisioner with no-ops. The reconciler
 // only calls ListOwnedVMs and Destroy via the orphan sweep.
@@ -161,6 +170,9 @@ type stubProv struct {
 	destroyErr error
 }
 
+func (s *stubProv) GuestInventory(ctx context.Context) (provisioner.GuestInventory, error) {
+	return provisioner.GuestInventory{CanReap: func(string) bool { return true }}, nil
+}
 func (s *stubProv) ListOwnedVMs(context.Context) ([]*provisioner.VM, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -230,7 +242,7 @@ func TestReconcile_AssignedBusy_Promotes(t *testing.T) {
 
 	mgr := &fakeManager{rows: []pool.RowSnapshot{
 		{VMID: 1001, Name: "gh-runner-test-1001", State: "assigned",
-			JobID: 42, StateSince: time.Now().Add(-time.Minute)},
+			RunnerID: 100, JobID: 42, StateSince: time.Now().Add(-time.Minute)},
 	}}
 	r, err := New(baseCfg(), newTestClient(t, srv), mgr, &stubProv{}, silentLogger(), nil)
 	require.NoError(t, err)
@@ -398,8 +410,8 @@ func TestReconcile_RunningMissing_Destroys(t *testing.T) {
 	require.Contains(t, mgr.destroyCalls[0].Reason, "missing")
 }
 
-// 10. hot + busy → promote (sneak-assignment)
-func TestReconcile_HotBusy_Promotes(t *testing.T) {
+// 10. A hot worker has no registration to promote.
+func TestReconcile_HotBusy_RequiresBinding(t *testing.T) {
 	t.Parallel()
 	srv := runnersServer(t, []fakeRunner{
 		{id: 300, name: "gh-runner-test-3001", status: "online", busy: true},
@@ -414,8 +426,7 @@ func TestReconcile_HotBusy_Promotes(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r.Tick(context.Background()))
 
-	require.Len(t, mgr.promoteCalls, 1)
-	require.Equal(t, 3001, mgr.promoteCalls[0].VMID)
+	require.Empty(t, mgr.promoteCalls)
 }
 
 // 11. hot + offline (normal pre-JIT state) → no action
@@ -451,7 +462,7 @@ func TestReconcile_PromoteFailure_MetersAndContinues(t *testing.T) {
 	mgr := &fakeManager{
 		rows: []pool.RowSnapshot{
 			{VMID: 9999, Name: "gh-runner-test-9999", State: "assigned",
-				JobID: 7, StateSince: time.Now().Add(-time.Minute)},
+				RunnerID: 999, JobID: 7, StateSince: time.Now().Add(-time.Minute)},
 		},
 		promoteErr: errors.New("store: row not found"),
 	}
@@ -1076,4 +1087,34 @@ func TestReconcile_RecyclingRowsLeftAlone(t *testing.T) {
 
 	require.Empty(t, mgr.promoteCalls, "recycling rows must never be promoted")
 	require.Empty(t, mgr.destroyCalls, "recycling rows must never be force-destroyed")
+}
+
+func TestReconcile_IgnorePreviousRegistration(t *testing.T) {
+	t.Parallel()
+	srv := runnersServer(t, []fakeRunner{{id: 701, name: "gh-runner-test-2002", status: "offline"}})
+	defer srv.Close()
+	mgr := &fakeManager{rows: []pool.RowSnapshot{{VMID: 2002, Name: "gh-runner-test-2002", State: "running", RunnerID: 702, StateSince: time.Now().Add(-time.Hour)}}}
+	r, err := New(baseCfg(), newTestClient(t, srv), mgr, &stubProv{}, silentLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Tick(t.Context()))
+	require.Empty(t, mgr.destroyCalls)
+}
+
+func TestReconcile_ListingPredatesRunningWorker(t *testing.T) {
+	t.Parallel()
+	mgr := &fakeManager{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Simulate a job starting after GitHub took its snapshot.
+		mgr.mu.Lock()
+		mgr.rows = []pool.RowSnapshot{{VMID: 2002, Name: "gh-runner-test-2002", State: "running", RunnerID: 702}}
+		mgr.mu.Unlock()
+		_, _ = io.WriteString(w, `{"total_count":0,"runners":[]}`)
+	}))
+	defer srv.Close()
+	r, err := New(baseCfg(), newTestClient(t, srv), mgr, &stubProv{}, silentLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Tick(t.Context()))
+	require.Empty(t, mgr.destroyCalls)
+	r.applyMatrix(t.Context(), mgr.rows, nil, true)
+	require.Empty(t, mgr.destroyCalls, "partial listings cannot prove a registration is missing")
 }

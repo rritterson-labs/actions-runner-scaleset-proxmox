@@ -40,6 +40,9 @@ func TestInjectJITConfig_TwoPhaseRenameSequence(t *testing.T) {
 		calls []call
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveWorkerLookup(w, r) {
+			return
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		var body map[string]any
@@ -65,7 +68,7 @@ func TestInjectJITConfig_TwoPhaseRenameSequence(t *testing.T) {
 	p := newTestProvisioner(t, srv, "pve1")
 	// base64-encoded {"runner_id":42}; matches the JSON-object shape
 	// validateDecodedJITConfig requires after the regex fast-path.
-	require.NoError(t, p.InjectJITConfig(t.Context(), &VM{VMID: 7, Node: "pve1"}, "eyJydW5uZXJfaWQiOjQyfQ=="))
+	require.NoError(t, p.InjectJITConfig(t.Context(), &VM{VMID: 10042, Node: "pve1"}, "eyJydW5uZXJfaWQiOjQyfQ=="))
 
 	// Expected sequence:
 	//   1. POST file-write (writes .tmp)

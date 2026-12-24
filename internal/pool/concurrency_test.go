@@ -115,13 +115,13 @@ func TestAllocateVMID_RecoversAfterDestroyClearsSlot(t *testing.T) {
 		}))
 	}
 
-	_, err := mgr.allocateVMID(context.Background())
+	_, err := mgr.allocateVMID(context.Background(), nil)
 	require.Error(t, err, "with both slots used, allocateVMID must return the exhaustion error")
 
 	// Free 30000 — simulates destroyAsync completing.
 	require.NoError(t, st.Delete(30000))
 
-	got, err := mgr.allocateVMID(context.Background())
+	got, err := mgr.allocateVMID(context.Background(), nil)
 	require.NoError(t, err, "allocator must recover once the slot is freed")
 	require.Equal(t, 30000, got,
 		"freed slot must be reused; if this fails the allocator is leaking range capacity after each destroy")
@@ -329,7 +329,7 @@ func TestAllocateVMID_NoCollisionAcrossDisjointRanges(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for i := 0; i < callsPerWorker; i++ {
-					id, err := m.allocateVMID(context.Background())
+					id, err := m.allocateVMID(context.Background(), nil)
 					if err != nil {
 						// Range may be momentarily saturated; that's fine,
 						// just don't insert and don't record.

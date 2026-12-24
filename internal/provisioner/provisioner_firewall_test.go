@@ -307,7 +307,7 @@ func TestClone_FirewallDisabledLeavesTemplateNICsAlone(t *testing.T) {
 func TestStart_FirewallEnsuredOnAdoptedVM(t *testing.T) {
 	t.Parallel()
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
-	fp.SeedVM("pve1", 10060, "gh-runner-test-10060", false, []string{"gh-scaleset"})
+	fp.SeedVM("pve1", 10060, "gh-runner-test-10060", false, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
 	require.NoError(t, fp.SetVMConfig(10060, "net0", "virtio=AA:BB:CC:DD:EE:60,bridge=vmbr0"))
 	p := newFirewallProvisioner(t, fp, config.FirewallConfig{
 		Enabled:       true,
@@ -358,7 +358,7 @@ func TestStart_FirewallAlreadySandboxedIsIdempotent(t *testing.T) {
 func TestStart_FirewallFailureBlocksBoot(t *testing.T) {
 	t.Parallel()
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
-	fp.SeedVM("pve1", 10062, "gh-runner-test-10062", false, []string{"gh-scaleset"})
+	fp.SeedVM("pve1", 10062, "gh-runner-test-10062", false, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
 	fp.InjectFault(fakeproxmox.Fault{Kind: fakeproxmox.FaultFirewallFail})
 	p := newFirewallProvisioner(t, fp, config.FirewallConfig{
 		Enabled:       true,
@@ -379,7 +379,7 @@ func TestStart_FirewallFailureBlocksBoot(t *testing.T) {
 func TestStart_FirewallDisabledMakesNoFirewallCalls(t *testing.T) {
 	t.Parallel()
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
-	fp.SeedVM("pve1", 10063, "gh-runner-test-10063", false, []string{"gh-scaleset"})
+	fp.SeedVM("pve1", 10063, "gh-runner-test-10063", false, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
 	p := newTestProvisioner(t, fp.Server, "pve1")
 
 	require.NoError(t, p.Start(context.Background(), &VM{VMID: 10063, Node: "pve1"}))

@@ -182,6 +182,20 @@ func IsOwnedBy(wireTags, scaleSetName string) bool {
 	return slices.Contains(decoded, Marker) && slices.Contains(decoded, owner)
 }
 
+// IsSoleOwner additionally rejects conflicting scale-set markers before mutation.
+func IsSoleOwner(wireTags, scaleSetName string) bool {
+	if !IsOwnedBy(wireTags, scaleSetName) {
+		return false
+	}
+	owner, _ := OwnerTag(scaleSetName)
+	for _, tag := range Decode(wireTags) {
+		if strings.HasPrefix(tag, ownerPrefix) && tag != owner {
+			return false
+		}
+	}
+	return true
+}
+
 // sanitize lowercases and replaces disallowed characters with '-'.
 func sanitize(s string) string {
 	var b strings.Builder

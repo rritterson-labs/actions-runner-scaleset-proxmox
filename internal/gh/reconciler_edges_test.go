@@ -181,7 +181,7 @@ func TestReconcile_FastOnlineBusyOfflineTransitions(t *testing.T) {
 	// Row starts Assigned, well within AssignedGrace.
 	mgr := &fakeManager{rows: []pool.RowSnapshot{{
 		VMID: 2001, Node: "pve1", Name: "gh-runner-test-2001",
-		State: "assigned", CreatedAt: time.Now(), StateSince: time.Now(),
+		State: "assigned", RunnerID: 111, CreatedAt: time.Now(), StateSince: time.Now(),
 	}}}
 	cfg := baseCfg()
 	rec, err := New(cfg, newTestClient(t, srv), mgr, &stubProv{}, silentLogger(), nil)

@@ -53,7 +53,13 @@ func (f *fakePool) AcquireForProfile(_ context.Context, _ int64, _ string, _ int
 	return nil, pool.ErrNoneAvailable
 }
 func (f *fakePool) MarkRunning(_ context.Context, _ int, _ int64) error { return nil }
-func (f *fakePool) SetRunnerID(_ context.Context, _ int, _ int64) error { return nil }
+func (f *fakePool) ReleaseUnbound(ctx context.Context, a *pool.VM) error {
+	return f.MarkCompleted(ctx, a.VMID)
+}
+func (f *fakePool) SetRunnerID(_ context.Context, _ *pool.VM, _ int64) error { return nil }
+func (f *fakePool) MarkJobCompleted(ctx context.Context, vmid int, _ int64) error {
+	return f.MarkCompleted(ctx, vmid)
+}
 func (f *fakePool) MarkCompleted(_ context.Context, vmid int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -71,7 +77,7 @@ func (f *fakePool) SetTargetSizes(string, int, int) error {
 	return nil
 }
 
-func (f *fakePool) PromoteToRunning(_ context.Context, _ int, _, _ int64) error {
+func (f *fakePool) PromoteToRunning(_ context.Context, _ pool.RowSnapshot, _ int64) error {
 	return nil
 }
 func (f *fakePool) Preempt(_ context.Context, vmid int, _ string) error {
@@ -82,6 +88,9 @@ func (f *fakePool) Preempt(_ context.Context, vmid int, _ string) error {
 }
 func (f *fakePool) StampJobMetadata(_ context.Context, _ int, _ pool.JobMetadata) error {
 	return nil
+}
+func (f *fakePool) DestroyObserved(ctx context.Context, row pool.RowSnapshot, reason string) error {
+	return f.ForceDestroy(ctx, row.VMID, reason)
 }
 func (f *fakePool) ForceDestroy(_ context.Context, vmid int, _ string) error {
 	f.mu.Lock()
