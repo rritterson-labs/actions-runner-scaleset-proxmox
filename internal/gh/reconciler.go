@@ -776,7 +776,7 @@ func (r *Reconciler) sweepProxmoxOrphans(ctx context.Context, rows []pool.RowSna
 		}
 		r.log.Warn("reconcile: orphan proxmox vm; destroying",
 			"vmid", pv.VMID, "node", pv.Node, "orphan_age", now.Sub(first))
-		if err := r.prov.Destroy(ctx, pv); err != nil {
+		if err := r.pool.DestroyOrphan(ctx, pv); err != nil {
 			r.log.Warn("reconcile: destroy orphan failed", "vmid", pv.VMID, "err", err)
 			continue
 		}

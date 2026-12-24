@@ -909,6 +909,32 @@ func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error
 	return m.forceDestroy(vmid, reason, nil)
 }
 
+// DestroyOrphan reserves an inventory-only worker before teardown. The
+// reconciler snapshot excludes draining rows and can also race an insert,
+// so leave any VMID already in the store to its current owner.
+func (m *manager) DestroyOrphan(ctx context.Context, vm *provisioner.VM) error {
+	if m.cfg.MaxAllocatedWorkers == 0 {
+		return m.prov.Destroy(ctx, vm)
+	}
+	profile := vm.Profile
+	if profile == "" || m.profileOf(profile) == nil {
+		profile = m.defaultProfile()
+	}
+	m.allocMu.Lock()
+	defer m.allocMu.Unlock()
+	if _, err := m.store.Get(vm.VMID); err == nil {
+		return nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if err := m.store.Insert(&store.VM{VMID: vm.VMID, Node: vm.Node, Name: vm.Name, Profile: profile, PoolKind: store.PoolKindWarm, State: store.StateDestroying}); err != nil {
+		return err
+	}
+	// Failed deletes remain visible to the existing stuck-row retry sweep.
+	m.destroyAsync(vm.VMID, vm.Node, profile)
+	return nil
+}
+
 // DestroyObserved limits a delayed reconciliation decision to the same assignment.
 func (m *manager) DestroyObserved(_ context.Context, row RowSnapshot, reason string) error {
 	return m.forceDestroy(row.VMID, reason, row.matches)
@@ -2801,10 +2827,6 @@ func (m *manager) destroy(ctx context.Context, vmid int, node string) {
 		releaseCancel()
 	}
 
-	if m.cfg.MaxAllocatedWorkers > 0 && deleted != nil {
-		// Retry pending demand once deletion is confirmed and its IP is free.
-		m.SignalRefill()
-	}
 	if runnerID != 0 && m.cfg.OnRunnerOrphaned != nil {
 		// Detach from dctx (which is derived from the worker/drain ctx)
 		// so a force-drain cancellation that arrives after Proxmox

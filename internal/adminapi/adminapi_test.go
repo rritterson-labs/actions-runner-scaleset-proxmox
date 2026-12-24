@@ -33,6 +33,7 @@ import (
 
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/observability"
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/pool"
+	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/provisioner"
 )
 
 // fakePool is a Manager whose calls record state for assertions.
@@ -89,6 +90,7 @@ func (f *fakePool) Preempt(_ context.Context, vmid int, _ string) error {
 func (f *fakePool) StampJobMetadata(_ context.Context, _ int, _ pool.JobMetadata) error {
 	return nil
 }
+func (f *fakePool) DestroyOrphan(context.Context, *provisioner.VM) error { return nil }
 func (f *fakePool) DestroyObserved(ctx context.Context, row pool.RowSnapshot, reason string) error {
 	return f.ForceDestroy(ctx, row.VMID, reason)
 }

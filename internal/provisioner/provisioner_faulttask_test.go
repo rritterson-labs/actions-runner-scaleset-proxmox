@@ -180,3 +180,21 @@ func TestDestroyRechecksOwnershipDuringShutdown(t *testing.T) {
 		})
 	}
 }
+
+func TestDestroyMissingTaskIsNotDeletionConfirmation(t *testing.T) {
+	fp := fakeproxmox.New(t, fakeproxmox.Options{})
+	fp.SeedVM("pve1", 10042, "gh-runner-test-10042", true, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, ":qmdestroy:10042:") && strings.HasSuffix(r.URL.Path, "/status") {
+			http.Error(w, "task does not exist", http.StatusNotFound)
+			return
+		}
+		fp.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	p := newTestProvisioner(t, proxy, "pve1")
+	vm := &VM{VMID: 10042, Node: "pve1"}
+	require.ErrorContains(t, p.Destroy(t.Context(), vm), "await delete")
+	require.False(t, p.IsRecentlyDestroyed(10042, time.Minute))
+	require.NoError(t, p.Destroy(t.Context(), vm))
+}

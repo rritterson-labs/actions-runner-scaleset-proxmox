@@ -878,3 +878,20 @@ func TestAllocationLimitSurvivesDeleteFailure(t *testing.T) {
 	_, err = mgr.allocateVMID(t.Context(), nil)
 	require.NoError(t, err)
 }
+
+func TestAllocationLimitPreCloneFailureWaitsForReconcile(t *testing.T) {
+	st := newTestStore(t)
+	fp := &fakeProv{}
+	alloc := newCountingAllocator()
+	alloc.allocErr = errors.New("persistent IPAM failure")
+	mgr := newTestManager(t, st, fp, Config{
+		MaxAllocatedWorkers: 1,
+		Profiles:            []ProfileSettings{{Name: defaultProfileName, HotSize: 1, IPAM: alloc}},
+	})
+	mgr.reconcileOnce(t.Context())
+	mgr.wg.Wait()
+	require.True(t, storeEmpty(t, st))
+	require.Len(t, fp.destroys, 1)
+	require.Empty(t, mgr.refill)
+	require.Empty(t, fp.clones)
+}

@@ -15,20 +15,29 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/tags"
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/testutil/fakegithub"
 )
 
 // Two 8 GiB workers fit after the 4 GiB reserve. Keep the same node,
-// one concurrent job and zero standbys in both runs.
+// one concurrent job and zero standbys in all runs.
 func TestWorkerAllocationCeiling(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		limit int
+		name   string
+		limit  int
+		orphan bool
 	}{
-		{"uncapped_control", 0}, {"one_worker", 1},
+		{name: "uncapped_control"},
+		{name: "one_worker", limit: 1},
+		{name: "inventory_only", limit: 1, orphan: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			o := identityInheritedJob(t)
+			var o Options
+			if tc.orphan {
+				o = identityRecoveryOptions(t)
+			} else {
+				o = identityInheritedJob(t)
+			}
 			o.MaxAllocatedWorkers = tc.limit
 			o.Capacity = &CapacitySpec{ReserveMemoryMB: 4096}
 			p, gh := o.FakeProxmox, o.FakeGitHub
@@ -100,15 +109,30 @@ func TestWorkerAllocationCeiling(t *testing.T) {
 			defer allowDelete()
 			defer allowConfirmation()
 			h := Start(t, o)
-			identityAwaitRunning(t, h)
-			gh.SetStatistics(fakegithub.Statistics{TotalAssignedJobs: 1})
-			require.NoError(t, gh.PostJobCompleted(identityLiveName, identityLiveID))
+			// Statistics are delivered with the next GitHub message.
+			requestReplacement := func() {
+				gh.SetStatistics(fakegithub.Statistics{TotalAssignedJobs: 1})
+				require.NoError(t, gh.PostJobCompleted(identityLiveName, identityLiveID))
+			}
+			if tc.orphan {
+				// Appears after startup without a pool row. Wait for the orphan
+				// sweep to initiate deletion before introducing demand.
+				owner, err := tags.OwnerTag(identitySetName)
+				require.NoError(t, err)
+				p.SeedVM("pve1", 10000, identityLiveName, false, []string{tags.Marker, owner, tags.ProfileTag("linux")})
+			} else {
+				identityAwaitRunning(t, h)
+				requestReplacement()
+			}
 			select {
 			case <-deleting:
 			case <-time.After(20 * time.Second):
 				t.Fatal("no worker DELETE")
 			}
 
+			if tc.orphan {
+				requestReplacement()
+			}
 			// Require new admission attempts at each gate. Silence is not proof.
 			verifyDeferred := func() {
 				t.Helper()
@@ -142,7 +166,7 @@ func TestWorkerAllocationCeiling(t *testing.T) {
 			}
 			allowConfirmation()
 			require.Eventually(t, func() bool {
-				return delivered.Load() && gh.JITMintCount() == 1 && slices.Contains(gh.RunnerDeletions(), int64(identityLiveID))
+				return delivered.Load() && gh.JITMintCount() == 1 && (tc.orphan || slices.Contains(gh.RunnerDeletions(), int64(identityLiveID)))
 			}, 30*time.Second, 100*time.Millisecond)
 			require.True(t, confirmed.Load())
 			require.Equal(t, tc.limit == 0, earlyClone.Load())
