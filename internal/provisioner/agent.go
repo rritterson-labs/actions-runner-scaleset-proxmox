@@ -131,14 +131,23 @@ func (p *pmox) InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) er
 		attribute.Int("jit.bytes", len(jitConfig)),
 	))
 	defer span.End()
-	if _, err := p.getOwnedVM(ctx, vm); err != nil {
+	current, err := p.getOwnedVM(ctx, vm)
+	if err != nil {
+		return err
+	}
+	// A read-only probe preserves the transient boot retry without
+	// sending any credentials. Recheck ownership after the probe.
+	if _, err := current.AgentOsInfo(ctx); err != nil {
 		return wrapGuestAgent(err)
+	}
+	if _, err := p.getOwnedVM(ctx, vm); err != nil {
+		return err
 	}
 	// Only preflight is safe to retry. Once staging starts, an agent
 	// failure (even during status polling) can mean the guest consumed it.
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	err := p.injectJITConfigInner(ctx, vm, jitConfig)
+	err = p.injectJITConfigInner(ctx, vm, jitConfig)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "inject failed")
@@ -321,10 +330,19 @@ func (p *pmox) agentFileWrite(ctx context.Context, node string, vmid int, path s
 	}
 	apiPath := fmt.Sprintf("/nodes/%s/qemu/%d/agent/file-write", node, vmid)
 
-	// Proxmox returns {"data": null} on success; an opaque any is fine.
+	// Normally data is null. If the server reports a byte count, it
+	// must confirm the complete write before the watcher can be armed.
 	var resp json.RawMessage
 	if err := p.cli.Post(ctx, apiPath, body, &resp); err != nil {
 		return fmt.Errorf("agent file-write %s on vmid=%d: %w", path, vmid, err)
+	}
+	if len(resp) != 0 && string(resp) != "null" {
+		var ack struct {
+			Written *int `json:"written"`
+		}
+		if err := json.Unmarshal(resp, &ack); err != nil || ack.Written == nil || *ack.Written != len(content) {
+			return fmt.Errorf("agent file-write: incomplete or invalid acknowledgment")
+		}
 	}
 	p.log.Debug("agent file-write ok", "vmid", vmid, "node", node, "path", path, "bytes", len(content))
 	return nil

@@ -19,7 +19,7 @@ import (
 // The agent may have accepted a write even when its reply is lost.
 // The next job must never get a second delivery attempt on this VM.
 func TestGuestDeliveryFailureRetiresWorker(t *testing.T) {
-	for _, fault := range []string{"lost_status", "lost_write", "lost_rename", "missing_pid", "missing_code", "signal", "redirect"} {
+	for _, fault := range []string{"lost_status", "lost_write", "lost_rename", "missing_pid", "missing_code", "signal", "redirect", "short_write", "failed_poll"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			o := identityRecoveryOptions(t)
@@ -31,6 +31,10 @@ func TestGuestDeliveryFailureRetiresWorker(t *testing.T) {
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/agent/file-write"):
 					writes.Add(1)
+					if fault == "short_write" {
+						_, _ = w.Write([]byte(`{"data":{"written":0}}`))
+						return
+					}
 					if fault == "lost_write" {
 						original.ServeHTTP(httptest.NewRecorder(), r)
 						w.WriteHeader(http.StatusServiceUnavailable)
@@ -56,6 +60,10 @@ func TestGuestDeliveryFailureRetiresWorker(t *testing.T) {
 						w.WriteHeader(http.StatusBadRequest)
 						_, _ = w.Write([]byte(`{"errors":{"agent":"QEMU guest agent is not running"}}`))
 						return
+					case "failed_poll":
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = w.Write([]byte(`{"data":{"exited":true,"exitcode":0}}`))
+						return
 					case "missing_code":
 						_, _ = w.Write([]byte(`{"data":{"exited":true}}`))
 						return
@@ -75,7 +83,7 @@ func TestGuestDeliveryFailureRetiresWorker(t *testing.T) {
 			}, 30*time.Second, 100*time.Millisecond)
 			require.Equal(t, 1, gh.JITMintCount())
 			require.Equal(t, int32(1), writes.Load())
-			if fault == "lost_write" {
+			if fault == "lost_write" || fault == "short_write" {
 				require.Zero(t, renames.Load())
 			} else {
 				require.Equal(t, int32(1), renames.Load())

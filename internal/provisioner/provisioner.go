@@ -335,9 +335,9 @@ func newTracker(ttl time.Duration) *ttlcache.Cache[int, time.Time] {
 	)
 }
 
-// guestTransport bypasses the retry client for the two irreversible
-// guest handoff requests. A dropped response may follow a successful
-// write or rename. Even a redirect must not replay these POSTs.
+// guestTransport bypasses retries and redirects during guest delivery.
+// A dropped response may follow a successful write or rename. Require
+// successful HTTP status even if the response body looks valid.
 type guestTransport struct {
 	http.RoundTripper
 	once http.RoundTripper
@@ -345,7 +345,9 @@ type guestTransport struct {
 
 func (tr guestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	path := req.URL.Path
-	if req.Method != http.MethodPost || !(strings.HasSuffix(path, "/agent/file-write") || strings.HasSuffix(path, "/agent/exec")) {
+	mutation := req.Method == http.MethodPost && (strings.HasSuffix(path, "/agent/file-write") || strings.HasSuffix(path, "/agent/exec"))
+	poll := req.Method == http.MethodGet && strings.HasSuffix(path, "/agent/exec-status")
+	if !mutation && !poll {
 		return tr.RoundTripper.RoundTrip(req)
 	}
 	resp, err := tr.once.RoundTrip(req)
