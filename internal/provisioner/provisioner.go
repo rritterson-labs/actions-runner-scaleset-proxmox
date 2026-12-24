@@ -1002,6 +1002,9 @@ func (p *pmox) Destroy(ctx context.Context, vm *VM) error {
 		}
 		return fmt.Errorf("delete vm: %w", classifyProxmoxError(err))
 	}
+	if task == nil {
+		return errors.New("await delete: missing task ID")
+	}
 	if err := awaitTask(ctx, task, 120); err != nil {
 		// A missing task record says nothing about the guest. Retain the
 		// worker slot until retry checks the VM itself or deletion succeeds.
