@@ -217,6 +217,16 @@ verifies its origin and removes it. Check the Proxmox task history before
 acting on a skipped VM. Keep permissions scoped to worker resources, since
 Proxmox reads and mutations are separate requests.
 
+The controller reads `/cluster/resources` to skip occupied VMIDs before
+allocating an address and to protect existing guests during orphan runner
+cleanup. Give it visibility into the entire reserved range. Incomplete
+visibility can make an occupied ID look free.
+
+When adopting workers at startup, a failed power lookup or failed or
+truncated GitHub runner listing blocks the leader from serving jobs.
+Restore API access and retry startup. If the listing exceeds the pagination
+limit, reduce the number of registrations in scope first.
+
 Job notifications must carry the positive GitHub runner ID for the current
 registration. A late completion for a reused name cannot release its new
 worker. A missing notification can still be recovered by reconciliation.

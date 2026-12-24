@@ -143,9 +143,8 @@ type JobMetadata struct {
 // by runner name (which is also the VM name). Used by both the gh
 // reconciler's polling loop and the leader's one-shot Adopt pass.
 //
-// Implementations MUST be safe for concurrent calls. A nil lister is
-// allowed — Adopt treats it as "GitHub unavailable" and falls back to
-// power-state-only classification.
+// Implementations must be safe for concurrent calls. Nil disables GitHub
+// lookup for callers without a GitHub integration.
 type RunnerLister func(ctx context.Context) (map[string]RunnerInfo, error)
 
 // Manager is the entry point for the rest of the orchestrator.
@@ -240,15 +239,8 @@ type Manager interface {
 	// Provisioner.ListOwnedVMs, it queries the VM's Proxmox power state
 	// and (when a RunnerLister is wired) the corresponding GitHub
 	// runner, then inserts a row with the best-inferred PoolKind, State,
-	// and RunnerID. The continuous gh.Reconciler matrix converges any
-	// approximations on its next tick. Must be called before Run.
-	//
-	// Adopt is best-effort by design: a transient Proxmox or GitHub API
-	// blip skips an individual VM (logged at warn) rather than aborting
-	// leader startup. Returns a non-nil error only when ListOwnedVMs
-	// itself fails — the caller is expected to log it and continue with
-	// an empty pool (the orphan-sweep in gh.Reconciler will reap any
-	// stranded VMs once the API recovers).
+	// and RunnerID. Failed runner or power lookups block leader startup
+	// so a live worker is never offered as idle on an API error.
 	Adopt(ctx context.Context) error
 
 	// Run is the reconcile loop. Blocks until ctx is cancelled, then

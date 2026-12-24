@@ -1624,13 +1624,7 @@ func TestAdopt_OfflineRunner_BecomesAssigned(t *testing.T) {
 	require.Equal(t, runnerID, row.RunnerID)
 }
 
-// TestAdopt_OneHungVMDoesNotBlockStartup: a per-VM PowerState that
-// hangs (one stuck Proxmox node) must not pin leader-plane Adopt for
-// the full HTTP client timeout. classifyAdoption wraps each call in
-// adoptPowerStateTimeoutPerVM and falls back to Hot on timeout —
-// keeping the gh.Reconciler's matrix able to reclassify on its next
-// tick.
-func TestAdopt_OneHungVMDoesNotBlockStartup(t *testing.T) {
+func TestAdopt_HungVMLookupIsBounded(t *testing.T) {
 	// Mutates the package-level adoptPowerStateTimeoutPerVM, which
 	// every other Adopt test in this file reads — keep this test
 	// serial so -race doesn't flag the unsynchronised var.
@@ -1650,28 +1644,15 @@ func TestAdopt_OneHungVMDoesNotBlockStartup(t *testing.T) {
 	mgr := newTestManager(t, st, fp, Config{})
 
 	start := time.Now()
-	require.NoError(t, mgr.Adopt(context.Background()))
+	require.Error(t, mgr.Adopt(t.Context()))
 	elapsed := time.Since(start)
 	require.Less(t, elapsed, 2*time.Second,
 		"Adopt took %s; one hung VM should be bounded by adoptPowerStateTimeoutPerVM", elapsed)
 
-	// Hung VM still got adopted, defaulting to Hot.
-	row, err := st.Get(10010)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State,
-		"power-state timeout must fall back to Hot, not skip the VM")
-	// Fast VM classified normally.
-	row, err = st.Get(10011)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State)
+	require.True(t, storeEmpty(t, st))
 }
 
-// TestAdopt_PowerQueryFailure_DefaultsToHot: when Proxmox PowerState
-// fails for a single VM, adopt defaults to Hot rather than Warm — Hot
-// keeps the row visible to the gh.Reconciler's matrix, which will
-// promote to Running if a runner does turn out to be busy. Warm would
-// hide the row from the matrix entirely.
-func TestAdopt_PowerQueryFailure_DefaultsToHot(t *testing.T) {
+func TestAdopt_PowerQueryFailure_BlocksStartup(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	fp := &fakeProv{
@@ -1680,19 +1661,11 @@ func TestAdopt_PowerQueryFailure_DefaultsToHot(t *testing.T) {
 	}
 	mgr := newTestManager(t, st, fp, Config{})
 
-	require.NoError(t, mgr.Adopt(context.Background()))
-
-	row, err := st.Get(10005)
-	require.NoError(t, err)
-	require.Equal(t, store.StateHot, row.State)
-	require.Equal(t, store.PoolKindHot, row.PoolKind)
+	require.Error(t, mgr.Adopt(t.Context()))
+	require.True(t, storeEmpty(t, st))
 }
 
-// TestAdopt_GitHubListFailure_FallsBackToPowerOnly: a whole-pass GitHub
-// API failure must NOT abort adoption — every VM is still classified
-// from its power state, and the gh.Reconciler's next tick will
-// reclassify Hot rows whose runners turn out to be busy.
-func TestAdopt_GitHubListFailure_FallsBackToPowerOnly(t *testing.T) {
+func TestAdopt_GitHubFailureThenBusyWorker(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	fp := &fakeProv{
@@ -1702,25 +1675,26 @@ func TestAdopt_GitHubListFailure_FallsBackToPowerOnly(t *testing.T) {
 		},
 		powerStateBy: map[int]string{10006: "running", 10007: "stopped"},
 	}
-	cfg := Config{RunnerLister: func(context.Context) (map[string]RunnerInfo, error) {
-		return nil, errors.New("github 503")
-	}}
-	mgr := newTestManager(t, st, fp, cfg)
-
-	require.NoError(t, mgr.Adopt(context.Background()))
-
-	hot, err := st.Get(10006)
+	available := false
+	mgr := newTestManager(t, st, fp, Config{RunnerLister: func(context.Context) (map[string]RunnerInfo, error) {
+		if !available {
+			return nil, errors.New("github 503")
+		}
+		return map[string]RunnerInfo{"gh-runner-test-10006": {ID: 702, Online: true, Busy: true}}, nil
+	}})
+	require.Error(t, mgr.Adopt(t.Context()))
+	require.True(t, storeEmpty(t, st))
+	available = true
+	require.NoError(t, mgr.Adopt(t.Context()))
+	row, err := st.Get(10006)
 	require.NoError(t, err)
-	require.Equal(t, store.StateHot, hot.State)
-
-	warm, err := st.Get(10007)
-	require.NoError(t, err)
-	require.Equal(t, store.StateWarm, warm.State)
+	require.Equal(t, store.StateRunning, row.State)
+	require.Equal(t, int64(702), row.RunnerID)
+	_, err = mgr.Acquire(t.Context(), 42, 0)
+	require.ErrorIs(t, err, ErrNoneAvailable)
+	require.Empty(t, fp.destroys)
 }
 
-// TestAdopt_NilRunnerLister_OK: a nil lister is treated as "GitHub
-// unavailable" — same behavior as a lister returning an error. Allows
-// callers to skip GitHub wiring entirely.
 func TestAdopt_NilRunnerLister_OK(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)

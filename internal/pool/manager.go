@@ -187,12 +187,7 @@ type Config struct {
 	// free to be returned in place of the node being probed.
 	Nodes []string
 
-	// RunnerLister is consulted by Adopt to classify owner-tagged
-	// Proxmox VMs more precisely: a VM whose runner is busy on GitHub
-	// is adopted directly as Running with the right RunnerID, skipping
-	// the Hot → reconcile → promote round-trip the gh.Reconciler would
-	// otherwise do. Nil is OK — Adopt falls back to power-state-only
-	// classification (the gh.Reconciler's first tick converges anyway).
+	// Production always supplies a lister. A failed request blocks adoption.
 	RunnerLister RunnerLister
 }
 
@@ -1159,8 +1154,6 @@ func (m *manager) shouldRecycle(row *store.VM) bool {
 	return time.Since(row.CreatedAt) < maxAge
 }
 
-// Recover reconciles the (empty) in-memory store against Proxmox reality
-// on startup. With no persistent state to load, this collapses to
 // Adopt seeds the in-memory store from Proxmox + GitHub observations
 // for every owner-tagged VM the previous leader (or this process's
 // prior incarnation) left behind. The classification matrix is:
@@ -1170,18 +1163,9 @@ func (m *manager) shouldRecycle(row *store.VM) bool {
 //	power=running, runner busy             → Running  / PoolKindHot (with RunnerID)
 //	power=running, runner online & idle    → Assigned / PoolKindHot (with RunnerID)
 //	power=running, runner offline          → Assigned / PoolKindHot (with RunnerID)
-//	power query failed                     → Hot    / PoolKindHot (safe fallback)
 //
-// The gh.Reconciler's matrix converges any misclassifications on its
-// next tick (Hot+busy → promote to Running, Assigned/Running grace
-// timers, etc.), so adoption only needs to be approximately right.
-//
-// Best-effort by design: a per-VM PowerState or store.Insert failure
-// is logged and the loop continues. The whole-pass error is returned
-// only when ListOwnedVMs itself fails — Proxmox is unreachable, no
-// classification is possible. The caller (app.runLeaderPlane) logs
-// and continues with an empty pool; the orphan-sweep in gh.Reconciler
-// will reap any stranded VMs once Proxmox recovers.
+// Verify all power states and the runner listing before making any
+// inherited worker available. An unknown worker may have a live job.
 //
 // JobID is intentionally left 0: we don't know which GitHub job an
 // in-flight runner is executing, and the power-poller / reconciler
@@ -1192,30 +1176,37 @@ func (m *manager) Adopt(ctx context.Context) error {
 		return fmt.Errorf("adopt: list owned vms: %w", err)
 	}
 
-	// Best-effort GitHub runner snapshot. A whole-pass failure here is
-	// non-fatal: power-state-only classification still preserves every
-	// inherited VM; the next gh.Reconciler tick reclassifies Hot rows
-	// whose runners turn out to be busy.
+	if len(pmoxVMs) == 0 {
+		return nil
+	}
+	powers := make([]string, len(pmoxVMs))
+	for i, pv := range pmoxVMs {
+		vmCtx, cancel := context.WithTimeout(ctx, adoptPowerStateTimeoutPerVM)
+		power, err := m.prov.PowerState(vmCtx, pv)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("adopt: power for vm %d: %w", pv.VMID, err)
+		}
+		if power != "running" && power != "stopped" {
+			return fmt.Errorf("adopt: uncertain power for vm %d: %q", pv.VMID, power)
+		}
+		powers[i] = power
+	}
 	var runners map[string]RunnerInfo
 	if m.cfg.RunnerLister != nil {
 		runners, err = m.cfg.RunnerLister(ctx)
 		if err != nil {
-			m.log.Warn("adopt: github runner list failed; classifying by power-state only", "err", err)
-			runners = nil
+			return fmt.Errorf("adopt: list runners: %w", err)
 		}
 	}
-
-	for _, pv := range pmoxVMs {
-		m.adoptOne(ctx, pv, runners)
+	for i, pv := range pmoxVMs {
+		m.adoptOne(pv, runners, powers[i])
 	}
 	return nil
 }
 
-// adoptOne classifies a single inherited VM and inserts it into the
-// store. Extracted so the per-VM error paths can `return` cleanly
-// without leaking the loop control structure into the classification.
-func (m *manager) adoptOne(ctx context.Context, pv *provisioner.VM, runners map[string]RunnerInfo) {
-	state, kind, runnerID := m.classifyAdoption(ctx, pv, runners)
+func (m *manager) adoptOne(pv *provisioner.VM, runners map[string]RunnerInfo, power string) {
+	state, kind, runnerID := classifyAdoption(power, pv, runners)
 	// Route the adopted VM into a known profile. An unrecognised
 	// profile name (operator removed a profile config but VMs from
 	// it still exist on Proxmox) is force-routed to the default
@@ -1326,26 +1317,7 @@ var adoptionMatrix = map[adoptionKey]adoptionClass{
 	{powerRunning: true, runnerPresent: true, runnerBusy: true}: {store.StateRunning, store.PoolKindHot, true},
 }
 
-// classifyAdoption picks (State, PoolKind, RunnerID) for one inherited
-// VM from observable Proxmox power state and the GitHub runner snapshot
-// (which may be nil when GitHub was unreachable).
-//
-// The PowerState query failure path defaults to Hot (NOT Warm) so the
-// reconciler's hot+busy → promote-to-Running rule can recover any
-// in-flight job if a runner does turn out to be registered. Defaulting
-// to Warm would hide the VM from the reconciler's matrix entirely.
-func (m *manager) classifyAdoption(ctx context.Context, pv *provisioner.VM, runners map[string]RunnerInfo) (store.State, store.PoolKind, int64) {
-	// Per-VM timeout so one stuck node doesn't pin the leader-plane
-	// startup. The default-to-hot fallback below absorbs the timeout
-	// cleanly — the gh.Reconciler reclassifies on its first tick.
-	vmCtx, cancel := context.WithTimeout(ctx, adoptPowerStateTimeoutPerVM)
-	defer cancel()
-	power, err := m.prov.PowerState(vmCtx, pv)
-	if err != nil {
-		m.log.Warn("adopt: power-state query failed; defaulting to hot",
-			"vmid", pv.VMID, "node", pv.Node, "err", err)
-		return store.StateHot, store.PoolKindHot, 0
-	}
+func classifyAdoption(power string, pv *provisioner.VM, runners map[string]RunnerInfo) (store.State, store.PoolKind, int64) {
 	gr, present := runners[pv.Name]
 	key := adoptionKey{
 		powerRunning:  power == "running",

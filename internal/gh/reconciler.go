@@ -299,9 +299,7 @@ func ListRunnersByPrefix(ctx context.Context, gh *github.Client, scope githubaut
 // runner's ABSENCE (the orphan sweep) must not act on a truncated view:
 // a runner living on an un-fetched page looks "gone" and would have its
 // orphan-grace tracking reset every tick, so it could evade the reaper
-// indefinitely. The Adopt/RunnerLister callers don't care — absence on a
-// truncated page just defers that runner's adoption to a later pass — so
-// the exported wrapper drops the flag.
+// indefinitely. NewRunnerLister also checks this flag before adoption.
 func listRunnersByPrefix(ctx context.Context, gh *github.Client, scope githubauth.Scope, prefix string, log *slog.Logger) (out map[string]pool.RunnerInfo, truncated bool, err error) {
 	const maxListPages = 50
 	out = make(map[string]pool.RunnerInfo)
@@ -438,7 +436,11 @@ func isTransientListError(err error, resp *github.Response) bool {
 // independently via listOurRunners.
 func NewRunnerLister(gh *github.Client, scope githubauth.Scope, prefix string, log *slog.Logger) pool.RunnerLister {
 	return func(ctx context.Context) (map[string]pool.RunnerInfo, error) {
-		return ListRunnersByPrefix(ctx, gh, scope, prefix, log)
+		rows, truncated, err := listRunnersByPrefix(ctx, gh, scope, prefix, log)
+		if truncated {
+			return nil, errors.New("incomplete GitHub listing during adoption")
+		}
+		return rows, err
 	}
 }
 
