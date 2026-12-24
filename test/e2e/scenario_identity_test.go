@@ -3,7 +3,13 @@
 package e2e
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,10 +95,86 @@ func TestWorkerStaleCompletion(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return h.MetricValue(t, "scaleset_listener_messages_total", formatLabel("kind", "job_completed")) >= 2
 	}, 15*time.Second, 100*time.Millisecond)
-	require.Equal(t, float64(1), h.MetricValue(t, "scaleset_pool_size", formatLabel("state", "running")))
+	// The gauge can lag a transition into draining. Query the store directly.
+	resp := h.AdminRequest(t, http.MethodGet, "/admin/state", nil)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var current poolStateView
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&current))
+	require.Equal(t, 1, current.Pool.Running)
 	require.Empty(t, o.FakeGitHub.RunnerDeletions())
 	require.NoError(t, o.FakeGitHub.PostJobCompleted(identityLiveName, identityLiveID))
 	require.Eventually(t, func() bool {
 		return len(o.FakeProxmox.Snapshot()) == 1 && slices.Contains(o.FakeGitHub.RunnerDeletions(), int64(identityLiveID))
 	}, 25*time.Second, 100*time.Millisecond)
+}
+
+// A failed adoption must abort the leader attempt before it subscribes to
+// jobs. A later successful listing must recover the inherited registration.
+func TestWorkerStartupRetriesBeforeListening(t *testing.T) {
+	t.Parallel()
+	o := identityInheritedJob(t)
+	gh := o.FakeGitHub
+	original := gh.Config.Handler
+	var listings, sessions atomic.Int32
+	var premature atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/actions/runners"):
+			if listings.Add(1) == 1 {
+				http.Error(w, "simulated runner listing denial", http.StatusForbidden)
+				return
+			}
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sessions"):
+			if listings.Load() < 2 {
+				premature.Store(true)
+			}
+			sessions.Add(1)
+		}
+		original.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	gh.URL = proxy.URL
+
+	h := Start(t, o)
+	identityAwaitRunning(t, h)
+	require.Eventually(t, func() bool { return sessions.Load() > 0 }, 10*time.Second, 50*time.Millisecond)
+	require.False(t, premature.Load(), "startup must not open a session after a failed listing")
+	require.Empty(t, gh.RunnerDeletions())
+	require.Zero(t, gh.JITMintCount())
+	h.Stop(t)
+
+	h = Start(t, o)
+	identityAwaitRunning(t, h)
+	require.Empty(t, gh.RunnerDeletions())
+	require.NoError(t, gh.PostJobCompleted(identityLiveName, identityLiveID))
+	require.Eventually(t, func() bool {
+		return len(o.FakeProxmox.Snapshot()) == 1 && slices.Contains(gh.RunnerDeletions(), int64(identityLiveID))
+	}, 25*time.Second, 100*time.Millisecond)
+	require.Zero(t, gh.JITMintCount())
+}
+
+func TestWorkerAdoptionUsesScaleSetRange(t *testing.T) {
+	t.Parallel()
+	p := fakeproxmox.New(t, fakeproxmox.Options{})
+	// The harness splits the global range at 10500. Each scale set has a
+	// valid worker at its boundary and a lookalike in the other range.
+	for name, ids := range map[string][]int{"alpha": {10499, 10501}, "beta": {10500, 10498}} {
+		owner, err := tags.OwnerTag(name)
+		require.NoError(t, err)
+		for _, id := range ids {
+			p.SeedVM("pve1", id, fmt.Sprintf("gh-runner-%s-%d", name, id), false, []string{tags.Marker, owner})
+		}
+	}
+	h := Start(t, Options{FakeProxmox: p, Scalesets: []ScalesetSpec{{Name: "alpha"}, {Name: "beta"}}})
+	require.Eventually(t, func() bool {
+		var ids []int
+		for _, vm := range p.Snapshot() {
+			ids = append(ids, vm.VMID)
+		}
+		return slices.Equal(ids, []int{9000, 10498, 10501})
+	}, 15*time.Second, 100*time.Millisecond)
+	// Wait for pending shutdown work to finish before checking the survivors.
+	h.Stop(t)
+	require.Len(t, p.Snapshot(), 3)
 }

@@ -1107,9 +1107,16 @@ func (p *pmox) GuestInventory(ctx context.Context) (GuestInventory, error) {
 	if err := p.cli.Get(ctx, "/cluster/resources", &resources); err != nil {
 		return GuestInventory{}, err
 	}
+	// A null response is not evidence that every worker ID is available.
+	if resources == nil {
+		return GuestInventory{}, errors.New("missing cluster resource inventory")
+	}
 	occupied := make(map[int]bool)
 	names := make(map[string]bool)
 	for _, r := range resources {
+		if r == nil {
+			return GuestInventory{}, errors.New("null cluster resource in inventory")
+		}
 		if r.Type == "qemu" || r.Type == "lxc" {
 			occupied[int(r.VMID)] = true //nolint:gosec // bounded Proxmox VMID
 			names[r.Name] = true

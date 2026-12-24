@@ -3915,3 +3915,26 @@ func TestAllocateVMID_SkipUnownedGuests(t *testing.T) {
 		return len(fp.clones) == 1 && fp.clones[0].NewVMID == 10001 && fp.clones[0].IPConfig == "ip=192.0.2.1/24"
 	}, 2*time.Second, 10*time.Millisecond)
 }
+
+func TestAdopt_UnknownPowerLeavesWholePoolUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"", "paused"} {
+		t.Run("power_"+state, func(t *testing.T) {
+			st := newTestStore(t)
+			fp := &fakeProv{
+				listOwnedRet: []*provisioner.VM{
+					{VMID: 10000, Node: "pve1", Name: "gh-runner-test-10000"},
+					{VMID: 10001, Node: "pve1", Name: "gh-runner-test-10001"},
+				},
+				powerStateBy: map[int]string{10000: "running", 10001: state},
+			}
+			mgr := newTestManager(t, st, fp, Config{RunnerLister: func(context.Context) (map[string]RunnerInfo, error) {
+				t.Error("unexpected runner lookup before validating all power states")
+				return nil, nil
+			}})
+			require.ErrorContains(t, mgr.Adopt(t.Context()), "10001")
+			require.True(t, storeEmpty(t, st))
+			require.Empty(t, fp.destroys)
+		})
+	}
+}

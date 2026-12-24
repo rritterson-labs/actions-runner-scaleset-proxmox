@@ -143,3 +143,13 @@ func TestProfileOf(t *testing.T) {
 		require.Equal(t, tags.DefaultProfile, tags.ProfileOf(""))
 	})
 }
+
+func TestIsSoleOwner(t *testing.T) {
+	t.Parallel()
+	const own = "gh-scaleset-owner-linux"
+	const pair = "gh-scaleset;" + own
+	require.True(t, tags.IsSoleOwner("profile; "+pair+" ;extra", "linux"))
+	for _, wire := range []string{own, "gh-scaleset", pair + ";gh-scaleset-owner-linux-gpu", "gh-scaleset-owner-other; " + pair, pair + ";gh-scaleset-owner-"} {
+		require.False(t, tags.IsSoleOwner(wire, "linux"), wire)
+	}
+}

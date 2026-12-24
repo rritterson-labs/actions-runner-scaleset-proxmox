@@ -44,6 +44,12 @@ func TestListRunnersByPrefix_SignalsTruncationAtPageCap(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, truncated, "an over-cap listing must report truncated=true")
 	require.NotEmpty(t, out, "the partial page contents are still returned")
+
+	// The startup lister cannot safely classify a missing runner from these pages.
+	list := NewRunnerLister(cli, githubauth.Scope{Org: "octocat"}, "gh-runner-test-", silentLogger())
+	rows, err := list(t.Context())
+	require.ErrorContains(t, err, "incomplete GitHub listing")
+	require.Nil(t, rows)
 }
 
 // TestCleanupOrphanRunners_TruncatedListDoesNotResetGraceClock pins the
@@ -188,4 +194,17 @@ func TestReconciler_ConcurrentTicksAndRowChurnNoRace(t *testing.T) {
 	}
 	cancel()
 	wg.Wait()
+}
+
+func TestRunnerListerRejectsAmbiguousName(t *testing.T) {
+	t.Parallel()
+	const name = "gh-runner-test-10042"
+	for _, ids := range [][2]int64{{701, 702}, {702, 701}} {
+		srv := runnersServer(t, []fakeRunner{{id: ids[0], name: name, status: "online", busy: true}, {id: ids[1], name: name, status: "offline"}})
+		list := NewRunnerLister(newTestClient(t, srv), githubauth.Scope{Org: "octocat"}, "gh-runner-test-", silentLogger())
+		rows, err := list(t.Context())
+		srv.Close()
+		require.Error(t, err)
+		require.Nil(t, rows)
+	}
 }

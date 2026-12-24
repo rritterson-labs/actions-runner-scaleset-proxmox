@@ -506,7 +506,7 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 	}
 
 	var runnerID int64
-	if jitCfg.Runner != nil && jitCfg.Runner.Name == vmObj.Name && jitCfg.Runner.RunnerScaleSetID == s.cfg.ScaleSetID {
+	if jitCfg != nil && jitCfg.Runner != nil && jitCfg.Runner.Name == vmObj.Name && jitCfg.Runner.RunnerScaleSetID == s.cfg.ScaleSetID {
 		runnerID = int64(jitCfg.Runner.ID)
 	}
 	// Never deliver credentials unless this assignment owns the registration.

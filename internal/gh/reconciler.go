@@ -314,6 +314,10 @@ func listRunnersByPrefix(ctx context.Context, gh *github.Client, scope githubaut
 			if !strings.HasPrefix(name, prefix) {
 				continue
 			}
+			// Never select a registration by response order during VMID reuse.
+			if prior, ok := out[name]; ok && prior.ID != gr.GetID() {
+				return nil, false, fmt.Errorf("conflicting GitHub runner IDs for %q", name)
+			}
 			out[name] = pool.RunnerInfo{
 				ID:     gr.GetID(),
 				Online: gr.GetStatus() == "online",

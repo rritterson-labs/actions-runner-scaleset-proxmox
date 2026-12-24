@@ -2,8 +2,12 @@ package provisioner
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -137,4 +141,42 @@ func TestRefuseForeignWorkerOperations(t *testing.T) {
 	require.ErrorContains(t, p.Stop(ctx, vm), "ownership")
 	require.ErrorContains(t, p.Destroy(ctx, vm), "ownership")
 	require.True(t, findVM(t, fp, 10042).Running)
+}
+
+func TestDestroyRechecksOwnershipDuringShutdown(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{"graceful", "hard_stop_fallback"} {
+		t.Run(outcome, func(t *testing.T) {
+			fp := fakeproxmox.New(t, fakeproxmox.Options{})
+			fp.SeedVM("pve1", 10042, "gh-runner-test-10042", true, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
+			var shutdown, hardStop, deletes atomic.Int32
+			proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/status/shutdown"):
+					shutdown.Add(1)
+					// Keep the status endpoint unchanged. Only the fresh config reveals the change.
+					if err := fp.SetVMConfig(10042, "tags", "gh-scaleset;gh-scaleset-owner-other"); err != nil {
+						t.Error(err)
+					}
+					if outcome == "hard_stop_fallback" {
+						http.Error(w, "simulated shutdown failure", http.StatusForbidden)
+						return
+					}
+				case strings.HasSuffix(r.URL.Path, "/status/stop"):
+					hardStop.Add(1)
+				case r.Method == http.MethodDelete:
+					deletes.Add(1)
+				}
+				fp.Config.Handler.ServeHTTP(w, r)
+			}))
+			defer proxy.Close()
+			p := newTestProvisioner(t, proxy, "pve1")
+			err := p.Destroy(t.Context(), &VM{VMID: 10042, Node: "pve1"})
+			require.ErrorContains(t, err, "ownership")
+			require.Equal(t, int32(1), shutdown.Load())
+			require.Zero(t, hardStop.Load())
+			require.Zero(t, deletes.Load())
+			require.False(t, p.IsRecentlyDestroyed(10042, time.Minute))
+		})
+	}
 }

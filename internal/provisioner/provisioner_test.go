@@ -1513,3 +1513,54 @@ func TestEncodeNIC_CustomModel(t *testing.T) {
 	got := encodeNIC(CloneNIC{Bridge: "vmbr0", Model: "e1000"}, false)
 	require.Equal(t, "e1000,bridge=vmbr0", got)
 }
+
+func TestGuestInventoryProtectsIDsAndNames(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/cluster/resources", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[
+ {"type":"node","name":"gh-runner-test-10000"},
+ {"type":"qemu","vmid":10001,"name":"foreign","template":1},
+ {"type":"lxc","vmid":10002,"name":"gh-runner-test-10003","status":"stopped"}
+ ]}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	p := newTestProvisioner(t, srv, "pve1")
+	inventory, err := p.GuestInventory(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, map[int]bool{10001: true, 10002: true}, inventory.Occupied)
+	for _, suffix := range []string{"10001", "10002", "10003", "09999", "010004", "+10004", "gpu-10004", "9999", "11000"} {
+		require.False(t, inventory.CanReap(p.vmNamePrefix+suffix), suffix)
+	}
+	require.False(t, inventory.CanReap("10004"))
+	for _, suffix := range []string{"10000", "10999"} {
+		require.True(t, inventory.CanReap(p.vmNamePrefix+suffix), suffix)
+	}
+}
+
+func TestGuestInventoryFailureIsNotAnEmptyCluster(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"unavailable", http.StatusForbidden, "denied"},
+		{"null_list", http.StatusOK, `{"data":null}`},
+		{"null_entry", http.StatusOK, `{"data":[{"type":"node"},null]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			p := newTestProvisioner(t, srv, "pve1")
+			inventory, err := p.GuestInventory(t.Context())
+			require.Error(t, err)
+			require.Nil(t, inventory.CanReap)
+			require.Nil(t, inventory.Occupied)
+		})
+	}
+}
