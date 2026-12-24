@@ -933,14 +933,14 @@ func (p *pmox) Stop(ctx context.Context, vm *VM) error {
 		}
 		return err
 	}
-	return p.stopInternal(ctx, pVM)
+	return p.stopInternal(ctx, vm, pVM)
 }
 
 // stopInternal does the graceful-then-hard stop with an already-resolved
 // *proxmox.VirtualMachine. Lets callers (notably Destroy) reuse a handle
 // they already fetched instead of paying the GET-node + GET-vm round
 // trips a second time.
-func (p *pmox) stopInternal(ctx context.Context, pVM *proxmox.VirtualMachine) error {
+func (p *pmox) stopInternal(ctx context.Context, vm *VM, pVM *proxmox.VirtualMachine) error {
 	// Best-effort graceful shutdown.
 	task, err := pVM.Shutdown(ctx)
 	if err == nil {
@@ -958,7 +958,7 @@ func (p *pmox) stopInternal(ctx context.Context, pVM *proxmox.VirtualMachine) er
 		}
 		p.log.Warn("graceful shutdown timed out; falling back to hard stop", "vmid", pVM.VMID, "node", pVM.Node)
 	}
-	current, checkErr := p.getOwnedVM(ctx, &VM{VMID: int(pVM.VMID), Node: pVM.Node})
+	current, checkErr := p.getOwnedVM(ctx, vm)
 	if checkErr != nil {
 		return checkErr
 	}
@@ -982,7 +982,7 @@ func (p *pmox) Destroy(ctx context.Context, vm *VM) error {
 		}
 		return err
 	}
-	if err := p.stopInternal(ctx, pVM); err != nil {
+	if err := p.stopInternal(ctx, vm, pVM); err != nil {
 		p.log.Warn("stop before destroy failed; proceeding to delete anyway", "vmid", vm.VMID, "err", err)
 	}
 	// Stop can block long enough for the VMID to change hands.

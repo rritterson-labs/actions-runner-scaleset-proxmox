@@ -3930,7 +3930,7 @@ func TestAdopt_UnknownPowerLeavesWholePoolUnavailable(t *testing.T) {
 			}
 			mgr := newTestManager(t, st, fp, Config{RunnerLister: func(context.Context) (map[string]RunnerInfo, error) {
 				t.Error("unexpected runner lookup before validating all power states")
-				return nil, nil
+				return map[string]RunnerInfo{}, nil
 			}})
 			require.ErrorContains(t, mgr.Adopt(t.Context()), "10001")
 			require.True(t, storeEmpty(t, st))
