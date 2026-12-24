@@ -1007,6 +1007,11 @@ func (p *pmox) Destroy(ctx context.Context, vm *VM) error {
 		// worker slot until retry checks the VM itself or deletion succeeds.
 		return fmt.Errorf("await delete: %w", err)
 	}
+	// The client can return nil for an empty task response. Only an
+	// explicit successful result confirms that qmdestroy completed.
+	if !task.IsSuccessful {
+		return fmt.Errorf("await delete: no successful result for task %s", task.UPID)
+	}
 	// PVE has finished the qmdestroy task. Record the timestamp so the
 	// pool's allocateVMID skips this VMID until the configured cooldown
 	// elapses — without this, a fresh clone targeting the same VMID
