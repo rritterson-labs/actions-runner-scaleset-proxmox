@@ -9,10 +9,13 @@
 package provisioner
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -358,6 +361,20 @@ func (tr guestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("guest handoff returned HTTP %d", resp.StatusCode)
 	}
+	// go-proxmox unwraps data and discards sibling errors. Check the
+	// envelope first, including for a successful null file-write reply.
+	const maxAck = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAck+1))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read guest acknowledgment: %w", err)
+	}
+	var envelope map[string]json.RawMessage
+	if len(body) > maxAck || json.Unmarshal(body, &envelope) != nil ||
+		envelope["data"] == nil || envelope["errors"] != nil || envelope["error"] != nil {
+		return nil, fmt.Errorf("invalid guest acknowledgment")
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return resp, nil
 }
 
