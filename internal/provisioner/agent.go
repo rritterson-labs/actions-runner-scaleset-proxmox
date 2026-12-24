@@ -132,9 +132,13 @@ func (p *pmox) InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) er
 	))
 	defer span.End()
 	if _, err := p.getOwnedVM(ctx, vm); err != nil {
-		return err
+		return wrapGuestAgent(err)
 	}
-	err := wrapGuestAgent(p.injectJITConfigInner(ctx, vm, jitConfig))
+	// Only preflight is safe to retry. Once staging starts, an agent
+	// failure (even during status polling) can mean the guest consumed it.
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	err := p.injectJITConfigInner(ctx, vm, jitConfig)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "inject failed")
@@ -192,6 +196,9 @@ func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command
 	if err := p.cli.Post(ctx, apiPath, body, &startResp.Data); err != nil {
 		return fmt.Errorf("agent exec start: %w", err)
 	}
+	if startResp.Data.PID <= 0 {
+		return fmt.Errorf("agent exec start: missing positive pid")
+	}
 	statusPath := fmt.Sprintf("/nodes/%s/qemu/%d/agent/exec-status", node, vmid)
 	// Bound the wait by both a wall-clock deadline (30s) and ctx
 	// cancellation. Most commands (like `mv`) finish in <100ms.
@@ -200,7 +207,8 @@ func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command
 	for {
 		var statusResp struct {
 			Exited   any    `json:"exited"`
-			Exitcode int    `json:"exitcode"`
+			Exitcode *int   `json:"exitcode"`
+			Signal   *int   `json:"signal"`
 			ErrData  string `json:"err-data"`
 		}
 		if err := p.cli.GetWithParams(pollCtx, statusPath, map[string]int{"pid": startResp.Data.PID}, &statusResp); err != nil {
@@ -221,8 +229,11 @@ func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command
 			exited = v == 1
 		}
 		if exited {
-			if statusResp.Exitcode != 0 {
-				return fmt.Errorf("agent exec %v failed: exit=%d stderr=%q", command, statusResp.Exitcode, statusResp.ErrData)
+			if statusResp.Signal != nil || statusResp.Exitcode == nil {
+				return fmt.Errorf("agent exec: missing normal exit status")
+			}
+			if *statusResp.Exitcode != 0 {
+				return fmt.Errorf("agent exec %v failed: exit=%d stderr=%q", command, *statusResp.Exitcode, statusResp.ErrData)
 			}
 			return nil
 		}

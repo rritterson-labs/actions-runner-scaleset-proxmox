@@ -335,6 +335,30 @@ func newTracker(ttl time.Duration) *ttlcache.Cache[int, time.Time] {
 	)
 }
 
+// guestTransport bypasses the retry client for the two irreversible
+// guest handoff requests. A dropped response may follow a successful
+// write or rename. Even a redirect must not replay these POSTs.
+type guestTransport struct {
+	http.RoundTripper
+	once http.RoundTripper
+}
+
+func (tr guestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	path := req.URL.Path
+	if req.Method != http.MethodPost || !(strings.HasSuffix(path, "/agent/file-write") || strings.HasSuffix(path, "/agent/exec")) {
+		return tr.RoundTripper.RoundTrip(req)
+	}
+	resp, err := tr.once.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("guest handoff returned HTTP %d", resp.StatusCode)
+	}
+	return resp, nil
+}
+
 // newProxmoxClient builds the underlying HTTP+API-token client.
 //
 // The HTTP transport is wrapped by hashicorp/go-retryablehttp so transient
@@ -384,6 +408,7 @@ func newProxmoxClient(cfg config.ProxmoxConfig) *proxmox.Client {
 	}
 
 	hc := retry.StandardClient()
+	hc.Transport = guestTransport{RoundTripper: hc.Transport, once: tr}
 	return proxmox.NewClient(cfg.Endpoint,
 		proxmox.WithHTTPClient(hc),
 		proxmox.WithAPIToken(cfg.Auth.TokenID, cfg.Auth.TokenSecret),
