@@ -131,6 +131,9 @@ func (p *pmox) InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) er
 		attribute.Int("jit.bytes", len(jitConfig)),
 	))
 	defer span.End()
+	if _, err := p.getOwnedVM(ctx, vm); err != nil {
+		return err
+	}
 	err := wrapGuestAgent(p.injectJITConfigInner(ctx, vm, jitConfig))
 	if err != nil {
 		span.RecordError(err)

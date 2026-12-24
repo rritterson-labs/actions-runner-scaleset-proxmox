@@ -889,7 +889,9 @@ func initScalesetStates(ctx context.Context, cfg *config.Config, log *slog.Logge
 	scStates := make(map[string]*scalesetState, len(cfg.Scalesets))
 	for _, s := range cfg.Scalesets {
 		vmPrefix := fmt.Sprintf("gh-runner-%s-", s.Name)
-		prov, err := provisioner.New(ctx, cfg.Proxmox, s.Name, vmPrefix, provisioner.Options{
+		pve := cfg.Proxmox
+		pve.VMIDRange = entryVMIDRange(s, cfg.Proxmox.VMIDRange)
+		prov, err := provisioner.New(ctx, pve, s.Name, vmPrefix, provisioner.Options{
 			CloneInflightTTL:     cfg.Pool.CloneInflightGrace.D(),
 			RecentlyDestroyedTTL: cfg.Pool.VMIDReuseCooldown.D() * 4,
 		}, log)

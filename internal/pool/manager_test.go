@@ -455,6 +455,7 @@ func TestMarkRunning_AssignedToRunning(t *testing.T) {
 	_, err := mgr.Acquire(context.Background(), 42, 0)
 	require.NoError(t, err)
 
+	require.NoError(t, mgr.SetRunnerID(context.Background(), 20000, 9999))
 	require.NoError(t, mgr.MarkRunning(context.Background(), 20000, 9999))
 	row, err := st.Get(20000)
 	require.NoError(t, err)
@@ -2743,15 +2744,12 @@ func TestSetRunnerID_StampsRowField(t *testing.T) {
 	require.Equal(t, store.StateAssigned, row.State, "state must not change")
 }
 
-// TestSetRunnerID_NoopOnMissingRow: a runner_id stamp for a vmid that
-// has already been destroyed (rare end-of-job race) must be a clean
-// no-op, not an error.
-func TestSetRunnerID_NoopOnMissingRow(t *testing.T) {
+func TestSetRunnerID_RejectsMissingRow(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 	mgr := newTestManager(t, st, &fakeProv{}, Config{})
 
-	require.NoError(t, mgr.SetRunnerID(context.Background(), 99999, 42))
+	require.Error(t, mgr.SetRunnerID(context.Background(), 99999, 42))
 }
 
 // TestDrain_CompletesNaturallyWhenWorkersFinish: when destroys finish on
@@ -3903,4 +3901,38 @@ func TestSweepStuckRows_RecyclingRowSelfHealsToDestroy(t *testing.T) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
 	require.Empty(t, fp.rollbacks, "the sweep must destroy, not retry the rollback")
+}
+
+func TestEventsRequireCurrentRegistration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := newTestStore(t)
+	seedHot(t, st, 1)
+	m := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
+	_, err := m.Acquire(ctx, 42, 0)
+	require.NoError(t, err)
+	const id = 20000
+	rows, err := m.ListRows(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.NoError(t, m.MarkJobCompleted(ctx, id, 702))
+	require.NoError(t, m.SetRunnerID(ctx, id, 702))
+	require.Error(t, m.SetRunnerID(ctx, id, 701))
+	require.NoError(t, m.DestroyObserved(ctx, rows[0], "stale snapshot"))
+	for _, state := range []store.State{store.StateAssigned, store.StateRunning} {
+		for _, old := range []int64{0, -1, 701} {
+			require.NoError(t, m.StampJobMetadata(ctx, id, JobMetadata{RunnerID: old, Org: "old"}))
+			require.NoError(t, m.MarkRunning(ctx, id, old))
+			require.NoError(t, m.PromoteToRunning(ctx, id, old, 55))
+			require.NoError(t, m.MarkJobCompleted(ctx, id, old))
+			v, err := st.Get(id)
+			require.NoError(t, err)
+			require.Equal(t, state, v.State)
+			require.Equal(t, int64(702), v.RunnerID)
+			require.Empty(t, v.Org)
+		}
+		require.NoError(t, m.MarkRunning(ctx, id, 702))
+	}
+	require.NoError(t, m.MarkJobCompleted(ctx, id, 702))
+	require.Eventually(t, func() bool { _, err := st.Get(id); return errors.Is(err, store.ErrNotFound) }, time.Second, time.Millisecond)
 }

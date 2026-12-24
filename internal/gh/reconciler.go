@@ -557,6 +557,9 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 	now := r.now()
 	for _, row := range rows {
 		gr, present := runners[row.Name]
+		if present && row.RunnerID > 0 && row.RunnerID != gr.ID {
+			continue
+		}
 		ghLabel := ghStateLabel(gr, present)
 		age := now.Sub(row.StateSince)
 
@@ -579,7 +582,7 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 				r.recordMismatch(row.State, ghLabel, action.mismatchKind)
 			}
 		case opDestroy:
-			r.forceDestroy(ctx, row.VMID, action.destroyMsg, row.State, ghLabel)
+			r.forceDestroy(ctx, row, action.destroyMsg, ghLabel)
 		}
 	}
 }
@@ -766,12 +769,12 @@ func (r *Reconciler) sweepProxmoxOrphans(ctx context.Context, rows []pool.RowSna
 	}
 }
 
-func (r *Reconciler) forceDestroy(ctx context.Context, vmid int, reason, dbState, ghLabel string) {
-	if err := r.pool.ForceDestroy(ctx, vmid, reason); err != nil {
-		r.log.Warn("reconcile: force destroy failed", "vmid", vmid, "err", err)
+func (r *Reconciler) forceDestroy(ctx context.Context, row pool.RowSnapshot, reason, ghLabel string) {
+	if err := r.pool.DestroyObserved(ctx, row, reason); err != nil {
+		r.log.Warn("reconcile: force destroy failed", "vmid", row.VMID, "err", err)
 		return
 	}
-	r.recordMismatch(dbState, ghLabel, "destroy")
+	r.recordMismatch(row.State, ghLabel, "destroy")
 }
 
 func (r *Reconciler) recordMismatch(dbState, ghState, action string) {

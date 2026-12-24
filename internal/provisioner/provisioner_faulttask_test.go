@@ -37,7 +37,7 @@ func TestAwaitTask_CloneTaskFailureSurfacesError(t *testing.T) {
 func TestAwaitTask_StartTaskFailureSurfacesError(t *testing.T) {
 	t.Parallel()
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
-	fp.SeedVM("pve1", 10042, "x", false /* stopped */, nil)
+	fp.SeedVM("pve1", 10042, "gh-runner-test-10042", false, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
 	fp.InjectFault(fakeproxmox.Fault{Kind: fakeproxmox.FaultTaskFails, TaskType: "qmstart"})
 
 	p := newFaultProvisioner(t, fp)
@@ -51,7 +51,7 @@ func TestAwaitTask_DestroyTaskFailureSurfacesError(t *testing.T) {
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
 	// Seed running so the pre-destroy stop step succeeds and the failure
 	// lands on the qmdestroy task itself.
-	fp.SeedVM("pve1", 10042, "x", true /* running */, nil)
+	fp.SeedVM("pve1", 10042, "gh-runner-test-10042", true, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
 	fp.InjectFault(fakeproxmox.Fault{Kind: fakeproxmox.FaultTaskFails, TaskType: "qmdestroy"})
 
 	p := newFaultProvisioner(t, fp)
@@ -72,7 +72,7 @@ func TestAwaitTask_DestroyTaskFailureSurfacesError(t *testing.T) {
 func TestSnapshotCreateAndRollback_RoundTrip(t *testing.T) {
 	t.Parallel()
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
-	fp.SeedVM("pve1", 10050, "gh-runner-test-10050", false /* stopped */, nil)
+	fp.SeedVM("pve1", 10050, "gh-runner-test-10050", false, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
 
 	p := newTestProvisioner(t, fp.Server, "pve1")
 	vm := &VM{VMID: 10050, Node: "pve1", Name: "gh-runner-test-10050"}
@@ -98,7 +98,7 @@ func TestSnapshotCreateAndRollback_RoundTrip(t *testing.T) {
 func TestSnapshotRollback_MissingSnapshotFails(t *testing.T) {
 	t.Parallel()
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
-	fp.SeedVM("pve1", 10051, "gh-runner-test-10051", false, nil)
+	fp.SeedVM("pve1", 10051, "gh-runner-test-10051", false, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
 
 	p := newTestProvisioner(t, fp.Server, "pve1")
 	err := p.SnapshotRollback(context.Background(), &VM{VMID: 10051, Node: "pve1"}, "scaleset-clean")
@@ -114,11 +114,27 @@ func TestSnapshotRollback_MissingSnapshotFails(t *testing.T) {
 func TestSnapshotCreate_TaskFailureSurfacesError(t *testing.T) {
 	t.Parallel()
 	fp := fakeproxmox.New(t, fakeproxmox.Options{})
-	fp.SeedVM("pve1", 10052, "gh-runner-test-10052", false, nil)
+	fp.SeedVM("pve1", 10052, "gh-runner-test-10052", false, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
 	fp.InjectFault(fakeproxmox.Fault{Kind: fakeproxmox.FaultTaskFails, TaskType: "qmsnapshot"})
 
 	p := newTestProvisioner(t, fp.Server, "pve1")
 	err := p.SnapshotCreate(context.Background(), &VM{VMID: 10052, Node: "pve1"}, "scaleset-clean")
 	require.Error(t, err, "a snapshot task that completes with a failure exitstatus must surface as an error")
 	require.Contains(t, err.Error(), "snapshot")
+}
+
+func TestRefuseForeignWorkerOperations(t *testing.T) {
+	t.Parallel()
+	fp := fakeproxmox.New(t, fakeproxmox.Options{})
+	fp.SeedVM("pve1", 10042, "gh-runner-test-10042", true, []string{"gh-scaleset", "gh-scaleset-owner-other"})
+	p := newFaultProvisioner(t, fp)
+	vm := &VM{VMID: 10042, Node: "pve1"}
+	ctx := t.Context()
+	require.ErrorContains(t, p.Start(ctx, vm), "ownership")
+	require.ErrorContains(t, p.InjectJITConfig(ctx, vm, "eyJydW5uZXJfaWQiOjQyfQ=="), "ownership")
+	require.ErrorContains(t, p.SnapshotCreate(ctx, vm, "clean"), "ownership")
+	require.ErrorContains(t, p.SnapshotRollback(ctx, vm, "clean"), "ownership")
+	require.ErrorContains(t, p.Stop(ctx, vm), "ownership")
+	require.ErrorContains(t, p.Destroy(ctx, vm), "ownership")
+	require.True(t, findVM(t, fp, 10042).Running)
 }

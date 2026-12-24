@@ -33,21 +33,7 @@ func newScalesetClient(t *testing.T, fg *fakegithub.Server, org string) *scalese
 	return cli
 }
 
-// TestProvisionOne_SetRunnerIDFailureIsNonFatal pins the swallowed-error
-// contract in provisionOne (#358): when pool.SetRunnerID fails, the
-// provision must still complete successfully — the JIT config was already
-// minted and injected, so the VM is delivered to GitHub and must NOT be
-// released. The error is logged, not returned.
-//
-// NOTE(#358): documents current behavior; possible bug — swallowing the
-// SetRunnerID error leaves the store row without a runner_id. If that row
-// is destroyed before the gh.Reconciler observes the runner (a sub-poll-
-// interval job), OnRunnerOrphaned has nothing to deregister and the
-// GitHub-side registration leaks until the orphan-runner sweep reaps it.
-// The production comment accepts this trade-off; this test locks in the
-// non-fatal behaviour so a regression to "return the error" (which would
-// wrongly release a delivered VM) is caught.
-func TestProvisionOne_SetRunnerIDFailureIsNonFatal(t *testing.T) {
+func TestProvisionOne_SetRunnerIDFailureBlocksDelivery(t *testing.T) {
 	t.Parallel()
 	fg := fakegithub.New(t, fakegithub.Options{})
 	cli := newScalesetClient(t, fg, "octocat")
@@ -65,14 +51,14 @@ func TestProvisionOne_SetRunnerIDFailureIsNonFatal(t *testing.T) {
 		VMID: 10042, Node: "pve1", Name: "gh-runner-test-10042",
 	})
 
-	require.True(t, ok,
-		"a swallowed SetRunnerID error must not fail the provision — the VM is already minted+injected")
+	require.False(t, ok)
+	require.Contains(t, fg.RunnerDeletions(), int64(100001))
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
 	require.Equal(t, []markedRunningCall{{VMID: 10042, RunnerID: 100001}}, fp.setRunnerIDCalls,
 		"SetRunnerID must have been attempted with the minted runner id before injection")
 	require.Empty(t, fp.markedCompleted,
-		"a delivered VM must NOT be released via MarkCompleted just because SetRunnerID failed")
+		"a failed binding must not release a different assignment")
 }
 
 // TestCleanupStaleRunnerByName_UsesOwnBoundedTimeout pins the detached-

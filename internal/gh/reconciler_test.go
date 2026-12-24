@@ -121,6 +121,9 @@ func (f *fakeManager) PromoteToRunning(_ context.Context, vmid int, runnerID, jo
 	return f.promoteErr
 }
 
+func (f *fakeManager) DestroyObserved(ctx context.Context, row pool.RowSnapshot, reason string) error {
+	return f.ForceDestroy(ctx, row.VMID, reason)
+}
 func (f *fakeManager) ForceDestroy(_ context.Context, vmid int, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -141,13 +144,16 @@ func (f *fakeManager) StampJobMetadata(context.Context, int, pool.JobMetadata) e
 }
 func (f *fakeManager) MarkRunning(context.Context, int, int64) error { return nil }
 func (f *fakeManager) SetRunnerID(context.Context, int, int64) error { return nil }
-func (f *fakeManager) MarkCompleted(context.Context, int) error      { return nil }
-func (f *fakeManager) Stats(context.Context) (pool.Stats, error)     { return pool.Stats{}, nil }
-func (f *fakeManager) Adopt(context.Context) error                   { return nil }
-func (f *fakeManager) Run(context.Context) error                     { return nil }
-func (f *fakeManager) SignalRefill()                                 {}
-func (f *fakeManager) SetDesiredCount(int)                           {}
-func (f *fakeManager) SetTargetSizes(string, int, int) error         { return nil }
+func (f *fakeManager) MarkJobCompleted(ctx context.Context, vmid int, _ int64) error {
+	return f.MarkCompleted(ctx, vmid)
+}
+func (f *fakeManager) MarkCompleted(context.Context, int) error  { return nil }
+func (f *fakeManager) Stats(context.Context) (pool.Stats, error) { return pool.Stats{}, nil }
+func (f *fakeManager) Adopt(context.Context) error               { return nil }
+func (f *fakeManager) Run(context.Context) error                 { return nil }
+func (f *fakeManager) SignalRefill()                             {}
+func (f *fakeManager) SetDesiredCount(int)                       {}
+func (f *fakeManager) SetTargetSizes(string, int, int) error     { return nil }
 
 // stubProv satisfies provisioner.Provisioner with no-ops. The reconciler
 // only calls ListOwnedVMs and Destroy via the orphan sweep.
@@ -1076,4 +1082,15 @@ func TestReconcile_RecyclingRowsLeftAlone(t *testing.T) {
 
 	require.Empty(t, mgr.promoteCalls, "recycling rows must never be promoted")
 	require.Empty(t, mgr.destroyCalls, "recycling rows must never be force-destroyed")
+}
+
+func TestReconcile_IgnorePreviousRegistration(t *testing.T) {
+	t.Parallel()
+	srv := runnersServer(t, []fakeRunner{{id: 701, name: "gh-runner-test-2002", status: "offline"}})
+	defer srv.Close()
+	mgr := &fakeManager{rows: []pool.RowSnapshot{{VMID: 2002, Name: "gh-runner-test-2002", State: "running", RunnerID: 702, StateSince: time.Now().Add(-time.Hour)}}}
+	r, err := New(baseCfg(), newTestClient(t, srv), mgr, &stubProv{}, silentLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Tick(t.Context()))
+	require.Empty(t, mgr.destroyCalls)
 }

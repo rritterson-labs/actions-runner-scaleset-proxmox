@@ -42,6 +42,7 @@ func newTestProvisioner(t *testing.T, srv *httptest.Server, templateNode string)
 			TokenSecret: "fake-secret",
 		},
 		TemplateVMID: 9000,
+		VMIDRange:    config.VMIDRange{Min: 10000, Max: 10999},
 	}
 	cli := newProxmoxClient(cfg)
 
@@ -49,6 +50,7 @@ func newTestProvisioner(t *testing.T, srv *httptest.Server, templateNode string)
 		cfg:               cfg,
 		cli:               cli,
 		scaleSetName:      "test-scaleset",
+		vmNamePrefix:      "gh-runner-test-",
 		templateNode:      templateNode,
 		log:               quietLogger(),
 		inFlightClones:    newTracker(5 * time.Minute),
@@ -166,6 +168,20 @@ func TestAgentFileWrite_PropagatesShortWriteFromProxmox(t *testing.T) {
 		"current contract: any 2xx response is success; if this fails, short-write detection landed and the test needs updating")
 }
 
+const ownedTestConfig = `{"data":{"name":"gh-runner-test-10042","tags":"gh-scaleset;gh-scaleset-owner-test-scaleset"}}`
+
+func serveWorkerLookup(w http.ResponseWriter, r *http.Request) bool {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/config"):
+		_, _ = io.WriteString(w, ownedTestConfig)
+	case strings.HasSuffix(r.URL.Path, "/status"), strings.HasSuffix(r.URL.Path, "/status/current"):
+		_, _ = io.WriteString(w, `{"data":{"vmid":10042}}`)
+	default:
+		return false
+	}
+	return true
+}
+
 func TestInjectJITConfig_RoutesToCorrectPath(t *testing.T) {
 	t.Parallel()
 	// InjectJITConfig does a 3-step dance: file-write to .tmp, then exec
@@ -177,6 +193,9 @@ func TestInjectJITConfig_RoutesToCorrectPath(t *testing.T) {
 		execBody  map[string]any
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveWorkerLookup(w, r) {
+			return
+		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/agent/file-write"):
 			raw, _ := io.ReadAll(r.Body)
@@ -197,10 +216,10 @@ func TestInjectJITConfig_RoutesToCorrectPath(t *testing.T) {
 
 	p := newTestProvisioner(t, srv, "pve1")
 	const jit = "eyJydW5uZXJfaWQiOjQyfQ==" // base64({"runner_id":42}); valid JSON object so decoded validation passes
-	err := p.InjectJITConfig(context.Background(), &VM{VMID: 12345, Node: "pve3"}, jit)
+	err := p.InjectJITConfig(context.Background(), &VM{VMID: 10042, Node: "pve3"}, jit)
 	require.NoError(t, err)
 
-	require.Equal(t, "/nodes/pve3/qemu/12345/agent/file-write", captured.writePath)
+	require.Equal(t, "/nodes/pve3/qemu/10042/agent/file-write", captured.writePath)
 	require.Equal(t, "/opt/actions-runner/jitconfig.env.tmp", captured.writeBody["file"])
 	require.Contains(t, captured.writeBody["content"], "JIT_CONFIG=")
 	require.Contains(t, captured.writeBody["content"], jit)
@@ -958,9 +977,7 @@ func listOwnedVMsServer(t *testing.T, nodeName, vmsJSON string) *httptest.Server
 // During that window the VM exists in PVE with our name prefix but
 // without the owner tag; ListOwnedVMs must NOT log "untagged orphan
 // detected" for VMIDs we are actively cloning — the orchestrator
-// already owns the VM, the tag just hasn't landed yet. The VM is
-// still included in the returned slice so callers see a complete
-// owned set.
+// expects the tags to appear shortly. Exclude the VM until then.
 func TestListOwnedVMs_SuppressesUntaggedWarningForInFlightClones(t *testing.T) {
 	t.Parallel()
 
@@ -985,10 +1002,7 @@ func TestListOwnedVMs_SuppressesUntaggedWarningForInFlightClones(t *testing.T) {
 
 	vms, err := p.ListOwnedVMs(context.Background())
 	require.NoError(t, err)
-	require.Len(t, vms, 1,
-		"in-flight VM must still be reported as owned (the row in the store points at this VMID)")
-	require.Equal(t, 10004, vms[0].VMID)
-
+	require.Empty(t, vms)
 	require.NotContains(t, logBuf.String(), "untagged orphan detected",
 		"the WARN must be suppressed while the clone is in-flight; got log: %s", logBuf.String())
 }
@@ -1149,9 +1163,7 @@ func TestClone_ClearsInFlightOnError(t *testing.T) {
 
 // TestListOwnedVMs_StillWarnsOnRealUntaggedOrphan is the corollary:
 // a VM matching the name prefix + VMID range but NOT in the in-flight
-// set is a genuine "crashed mid-clone" orphan from a previous
-// orchestrator process. Those still need the WARN so operators
-// notice them.
+// set needs operator investigation.
 func TestListOwnedVMs_StillWarnsOnRealUntaggedOrphan(t *testing.T) {
 	t.Parallel()
 	srv := listOwnedVMsServer(t, "pve1",
@@ -1339,7 +1351,7 @@ func TestStart_IdempotentOnAlreadyRunning(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/status/current"):
 			_, _ = io.WriteString(w, `{"data":{"vmid":10042,"name":"x","status":"running"}}`)
 		case strings.HasSuffix(r.URL.Path, "/config"):
-			_, _ = io.WriteString(w, `{"data":{}}`)
+			_, _ = io.WriteString(w, ownedTestConfig)
 		case strings.HasSuffix(r.URL.Path, "/status/start"):
 			// 400 (not 500) so go-proxmox preserves the body — the
 			// classifier reads `err.Error()` for the "already running"

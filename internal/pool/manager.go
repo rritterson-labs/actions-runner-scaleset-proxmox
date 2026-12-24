@@ -810,16 +810,18 @@ func (m *manager) AcquireForProfile(ctx context.Context, jobID int64, profile st
 // runs and OnRunnerOrphaned then leaks the GitHub registration.
 func (m *manager) SetRunnerID(_ context.Context, vmid int, runnerID int64) error {
 	if runnerID <= 0 {
-		return nil
+		return fmt.Errorf("invalid runner id %d", runnerID)
 	}
-	_, err := m.store.Update(vmid, func(v *store.VM) {
-		v.RunnerID = runnerID
+	row, err := m.store.Update(vmid, func(v *store.VM) {
+		if v.State == store.StateAssigned && v.RunnerID == 0 {
+			v.RunnerID = runnerID
+		}
 	})
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("set runner id: %w", err)
+	}
+	if row.RunnerID != runnerID || row.State != store.StateAssigned {
+		return fmt.Errorf("vm %d no longer awaiting this registration", vmid)
 	}
 	return nil
 }
@@ -834,6 +836,9 @@ func (m *manager) StampJobMetadata(_ context.Context, vmid int, meta JobMetadata
 		return nil
 	}
 	_, err := m.store.Update(vmid, func(v *store.VM) {
+		if meta.RunnerID <= 0 || v.RunnerID != meta.RunnerID || (v.State != store.StateAssigned && v.State != store.StateRunning) {
+			return
+		}
 		if meta.Org != "" {
 			v.Org = meta.Org
 		}
@@ -853,11 +858,10 @@ func (m *manager) StampJobMetadata(_ context.Context, vmid int, meta JobMetadata
 	return nil
 }
 
-// MarkRunning transitions Assigned → Running and stamps the runner ID.
+// MarkRunning transitions Assigned → Running only for the minted registration.
 func (m *manager) MarkRunning(_ context.Context, vmid int, runnerID int64) error {
-	ok, err := m.store.UpdateState(vmid, store.StateAssigned, store.StateRunning, func(v *store.VM) {
-		v.RunnerID = runnerID
-	})
+	ok, err := m.store.UpdateStateInIf(vmid, []store.State{store.StateAssigned}, store.StateRunning,
+		func(v *store.VM) bool { return runnerID > 0 && v.RunnerID == runnerID }, nil)
 	if err != nil {
 		return fmt.Errorf("mark running: %w", err)
 	}
@@ -874,9 +878,10 @@ func (m *manager) MarkRunning(_ context.Context, vmid int, runnerID int64) error
 // job before we even observed the assignment). A row already past Running
 // is left alone — this method is idempotent.
 func (m *manager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID int64) error {
-	ok, err := m.store.UpdateStateIn(vmid,
+	ok, err := m.store.UpdateStateInIf(vmid,
 		[]store.State{store.StateAssigned, store.StateHot},
 		store.StateRunning,
+		func(v *store.VM) bool { return runnerID > 0 && (v.RunnerID == 0 || v.RunnerID == runnerID) },
 		func(v *store.VM) {
 			v.RunnerID = runnerID
 			if jobID != 0 {
@@ -905,6 +910,17 @@ func (m *manager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID 
 // so we don't double-call prov.Destroy or burn duplicate Proxmox /
 // GitHub API budget.
 func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error {
+	return m.forceDestroy(vmid, reason, nil)
+}
+
+// DestroyObserved limits a delayed reconciliation decision to the same assignment.
+func (m *manager) DestroyObserved(_ context.Context, row RowSnapshot, reason string) error {
+	return m.forceDestroy(row.VMID, reason, func(v *store.VM) bool {
+		return v.RunnerID == row.RunnerID && string(v.State) == row.State && v.StateSince.Equal(row.StateSince) && v.CreatedAt.Equal(row.CreatedAt)
+	})
+}
+
+func (m *manager) forceDestroy(vmid int, reason string, matches func(*store.VM) bool) error {
 	from := []store.State{
 		store.StateProvisioning,
 		store.StateWarm,
@@ -916,7 +932,7 @@ func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error
 		store.StatePoison,
 	}
 	var node, profile string
-	ok, err := m.store.UpdateStateIn(vmid, from, store.StateDraining, func(v *store.VM) {
+	ok, err := m.store.UpdateStateInIf(vmid, from, store.StateDraining, matches, func(v *store.VM) {
 		node = v.Node
 		profile = v.Profile
 	})
@@ -1037,12 +1053,28 @@ func (m *manager) ListRows(_ context.Context) ([]RowSnapshot, error) {
 // no-op return (the existing rollback/destroy goroutine handles
 // cleanup).
 func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
+	return m.markCompleted(vmid, nil)
+}
+
+// MarkJobCompleted handles untrusted listener events. Internal cleanup can
+// also run before a JIT registration exists and uses MarkCompleted instead.
+func (m *manager) MarkJobCompleted(_ context.Context, vmid int, runnerID int64) error {
+	if runnerID <= 0 {
+		return nil
+	}
+	return m.markCompleted(vmid, func(v *store.VM) bool { return v.RunnerID == runnerID })
+}
+
+func (m *manager) markCompleted(vmid int, matches func(*store.VM) bool) error {
 	target, err := m.store.Get(vmid)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil // already gone
 		}
 		return fmt.Errorf("mark completed: lookup: %w", err)
+	}
+	if matches != nil && !matches(target) {
+		return nil
 	}
 	switch target.State {
 	case store.StateAssigned, store.StateRunning:
@@ -1068,9 +1100,9 @@ func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
 		// CAS Assigned/Running → Recycling inside one txn so a
 		// concurrent ForceDestroy can't revert us; the rollback worker
 		// owns the row from here.
-		ok, err := m.store.UpdateStateIn(vmid,
+		ok, err := m.store.UpdateStateInIf(vmid,
 			[]store.State{store.StateAssigned, store.StateRunning},
-			store.StateRecycling,
+			store.StateRecycling, matches,
 			func(v *store.VM) { v.StateSince = time.Now() },
 		)
 		if err != nil {
@@ -1084,9 +1116,9 @@ func (m *manager) MarkCompleted(_ context.Context, vmid int) error {
 	}
 	// CAS Assigned/Running → Draining inside one txn so a concurrent
 	// ForceDestroy can't revert us.
-	ok, err := m.store.UpdateStateIn(vmid,
+	ok, err := m.store.UpdateStateInIf(vmid,
 		[]store.State{store.StateAssigned, store.StateRunning},
-		store.StateDraining,
+		store.StateDraining, matches,
 		func(v *store.VM) { v.StateSince = time.Now() },
 	)
 	if err != nil {

@@ -131,6 +131,7 @@ type RunnerInfo struct {
 // the method even when (e.g.) only a class is known. Repo is the
 // full "owner/repo" form for index alignment with quotas lookups.
 type JobMetadata struct {
+	RunnerID      int64
 	Org           string
 	Repo          string
 	PriorityClass string
@@ -182,8 +183,7 @@ type Manager interface {
 	// GenerateJitRunnerConfig returns so a sub-15s job that completes
 	// before the gh.Reconciler observes the runner still has a
 	// runner_id available for OnRunnerOrphaned to deregister.
-	// Idempotent — a no-op if the row is missing or already has the
-	// same id.
+	// Refuse missing, non-assigned, and differently bound rows.
 	SetRunnerID(ctx context.Context, vmid int, runnerID int64) error
 
 	// StampJobMetadata records per-job metadata (org, repo,
@@ -195,9 +195,10 @@ type Manager interface {
 	// no-op.
 	StampJobMetadata(ctx context.Context, vmid int, meta JobMetadata) error
 
-	// MarkCompleted transitions a VM out of Running, queues it for
-	// destruction, and signals a refill. Called from HandleJobCompleted.
+	// MarkCompleted releases a worker during local cleanup, including before mint.
 	MarkCompleted(ctx context.Context, vmid int) error
+	// MarkJobCompleted releases only the registration identified by the listener.
+	MarkJobCompleted(ctx context.Context, vmid int, runnerID int64) error
 
 	// PromoteToRunning is the reconciler-side equivalent of MarkRunning:
 	// when GitHub reports a runner as busy but our DB still shows the row
@@ -205,6 +206,9 @@ type Manager interface {
 	// catches us up. Also accepts Hot → Running for the case where a job
 	// got assigned before we even saw the transition. Idempotent.
 	PromoteToRunning(ctx context.Context, vmid int, runnerID, jobID int64) error
+
+	// DestroyObserved discards stale decisions from the GitHub reconciler.
+	DestroyObserved(ctx context.Context, row RowSnapshot, reason string) error
 
 	// ForceDestroy unconditionally transitions a row to Draining and
 	// kicks destruction. Reason is logged for forensics — typical

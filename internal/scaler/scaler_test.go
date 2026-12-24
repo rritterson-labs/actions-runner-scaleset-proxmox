@@ -141,6 +141,9 @@ func (f *fakePool) SetDesiredCount(n int) {
 	f.desiredHistory = append(f.desiredHistory, n)
 }
 
+func (f *fakePool) MarkJobCompleted(ctx context.Context, vmid int, _ int64) error {
+	return f.MarkCompleted(ctx, vmid)
+}
 func (f *fakePool) MarkCompleted(_ context.Context, vmid int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -175,8 +178,11 @@ func (f *fakePool) SetRunnerID(_ context.Context, vmid int, runnerID int64) erro
 	return f.setRunnerIDErr
 }
 func (f *fakePool) PromoteToRunning(context.Context, int, int64, int64) error { return nil }
-func (f *fakePool) ForceDestroy(context.Context, int, string) error           { return nil }
-func (f *fakePool) Preempt(context.Context, int, string) error                { return nil }
+func (f *fakePool) DestroyObserved(ctx context.Context, row pool.RowSnapshot, reason string) error {
+	return f.ForceDestroy(ctx, row.VMID, reason)
+}
+func (f *fakePool) ForceDestroy(context.Context, int, string) error { return nil }
+func (f *fakePool) Preempt(context.Context, int, string) error      { return nil }
 func (f *fakePool) StampJobMetadata(context.Context, int, pool.JobMetadata) error {
 	return nil
 }
@@ -1465,5 +1471,13 @@ func TestMetricCardinality_EmptyOrgNonEmptyRepoDoesNotCrash(t *testing.T) {
 		require.NotPanics(t, func() {
 			_ = s.HandleJobStarted(context.Background(), evt)
 		}, "missing or empty (org, repo) fields must NOT panic the metric exporter (issue #290)")
+	}
+}
+
+func TestRejectNoncanonicalRunnerNames(t *testing.T) {
+	t.Parallel()
+	for _, suffix := range []string{"+42", "0042", "42-extra", "0"} {
+		_, ok := vmidFromRunnerName("runner-"+suffix, "runner-")
+		require.False(t, ok, suffix)
 	}
 }

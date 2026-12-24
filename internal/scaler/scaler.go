@@ -161,7 +161,8 @@ func (s *Scaler) HandleJobStarted(ctx context.Context, info *scaleset.JobStarted
 	// reconciler ListRows) can observe it.
 	org, repo, class := s.classifyJob(info)
 	if err := s.pool.StampJobMetadata(ctx, vmid, pool.JobMetadata{
-		Org: org, Repo: repo, PriorityClass: class.Name,
+		RunnerID: int64(info.RunnerID),
+		Org:      org, Repo: repo, PriorityClass: class.Name,
 	}); err != nil {
 		// Non-fatal: stamping is observability scaffolding. Log
 		// and move on so the actual state transition still
@@ -359,7 +360,7 @@ func (s *Scaler) HandleJobCompleted(ctx context.Context, info *scaleset.JobCompl
 		s.log.Warn("job_completed: cannot derive vmid from runner name", "runner_name", info.RunnerName)
 		return nil
 	}
-	return s.pool.MarkCompleted(ctx, vmid)
+	return s.pool.MarkJobCompleted(ctx, vmid, int64(info.RunnerID))
 }
 
 // maxConcurrentProvisions caps how many per-runner JIT generation +
@@ -508,25 +509,15 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 	if jitCfg.Runner != nil {
 		runnerID = int64(jitCfg.Runner.ID)
 	}
-	// Stamp the runner_id on the row before injection. This closes the
-	// race where a sub-15s job completes and is destroyed before the
-	// gh.Reconciler observes the runner — without an id on the row,
-	// OnRunnerOrphaned has nothing to deregister and the GitHub-side
-	// registration leaks.
-	if runnerID > 0 {
-		if err := s.pool.SetRunnerID(ctx, vmObj.VMID, runnerID); err != nil {
-			// Non-fatal: the gh.Reconciler will set it on its next pass —
-			// for jobs longer than one reconcile interval. Sub-15s jobs
-			// that complete before the next tick will be destroyed before
-			// the reconciler ever observes their runner_id, and
-			// OnRunnerOrphaned will have nothing to deregister. The
-			// GitHub-side registration then leaks until the orphan-runner
-			// sweep (cleanupOrphanRunners) reaps it on a subsequent tick.
-			// We accept this — SetRunnerID failures here are typically a
-			// row-was-destroyed-mid-flight signal, in which case the VM
-			// is already on its way out and the leak is bounded.
-			s.log.Warn("set runner id failed", "vmid", vmObj.VMID, "runner_id", runnerID, "err", err)
-		}
+	// Never deliver credentials unless this assignment owns the registration.
+	if runnerID <= 0 {
+		s.log.Error("jit response missing runner id", "vmid", vmObj.VMID)
+		return false
+	}
+	if err := s.pool.SetRunnerID(ctx, vmObj.VMID, runnerID); err != nil {
+		s.log.Warn("cannot bind runner id", "vmid", vmObj.VMID, "runner_id", runnerID, "err", err)
+		s.removeMintedRunner(ctx, runnerID)
+		return false
 	}
 
 	if err := s.injectWithRetry(ctx, &provisioner.VM{
@@ -536,10 +527,8 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 		// Helper enforces the closed enum on `op` so a future caller
 		// can't blow up Prometheus cardinality silently.
 		s.metrics.RecordProxmoxError(s.cfg.ScaleSetName, "inject_jit", vmObj.Node)
-		// Also deregister the runner we just minted; otherwise the
-		// next clone of this VMID will hit a 409.
-		s.cleanupStaleRunnerByName(vmObj.Name) //nolint:contextcheck // deliberately detached; see function comment
-		if mcErr := s.pool.MarkCompleted(ctx, vmObj.VMID); mcErr != nil {
+		s.removeMintedRunner(ctx, runnerID)
+		if mcErr := s.pool.MarkJobCompleted(ctx, vmObj.VMID, runnerID); mcErr != nil {
 			s.log.Warn("mark completed failed after jit injection error", "vmid", vmObj.VMID, "err", mcErr)
 		}
 		return false
@@ -547,9 +536,17 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 	return true
 }
 
+// Cleanup by ID so a later registration with the same name survives.
+func (s *Scaler) removeMintedRunner(parent context.Context, id int64) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), staleRunnerCleanupTimeout)
+	defer cancel()
+	if err := s.gh.RemoveRunner(ctx, id); err != nil {
+		s.log.Warn("remove minted runner failed", "runner_id", id, "err", err)
+	}
+}
+
 // cleanupStaleRunnerByName best-effort removes a runner registration
-// matching the given name. Used both before generating a new JIT (to
-// avoid 409 conflicts) and after a failed inject (to avoid leaking).
+// matching the given name before generating a new JIT.
 //
 // A persistent failure to deregister stale runners can permanently
 // break the pool (every clone of the same VMID hits 409), so we surface
@@ -693,7 +690,7 @@ func vmidFromRunnerName(name, prefix string) (int, bool) {
 	}
 	rest := strings.TrimPrefix(name, prefix)
 	vmid, err := strconv.Atoi(rest)
-	if err != nil || vmid <= 0 {
+	if err != nil || vmid <= 0 || strconv.Itoa(vmid) != rest {
 		return 0, false
 	}
 	return vmid, true

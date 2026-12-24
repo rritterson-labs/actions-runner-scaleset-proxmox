@@ -208,6 +208,19 @@ curl -s localhost:9100/metrics | grep scaleset_pool_size
 `warm_size` within a minute or two of the first clone. In the Proxmox UI you
 should see VMs appearing in your `vmid_range`, tagged with the scale set name.
 
+Reserve a separate VMID range and runner name prefix for each scale set.
+Before adopting or removing a VM, the controller checks the effective range,
+the exact name `gh-runner-<scale-set>-<vmid>`, the `gh-scaleset` marker and
+the matching owner tag. Templates and conflicting owner tags are excluded.
+A clone interrupted before tagging can occupy a slot until an operator
+verifies its origin and removes it. Check the Proxmox task history before
+acting on a skipped VM. Keep permissions scoped to worker resources, since
+Proxmox reads and mutations are separate requests.
+
+Job notifications must carry the positive GitHub runner ID for the current
+registration. A late completion for a reused name cannot release its new
+worker. A missing notification can still be recovered by reconciliation.
+
 Now run a job:
 
 ```yaml
