@@ -92,10 +92,11 @@ func (s Stats) LiveWarm() int { return s.Warm }
 // VM is the pool's external view of a managed VM. It is intentionally
 // thin; the full state row lives in the ent store.
 type VM struct {
-	VMID    int
-	Node    string
-	Name    string
-	Profile string
+	VMID       int
+	Node       string
+	Name       string
+	Profile    string
+	AssignedAt time.Time
 }
 
 // RowSnapshot is the reconciler's view of a single VM row. It excludes
@@ -184,7 +185,8 @@ type Manager interface {
 	// before the gh.Reconciler observes the runner still has a
 	// runner_id available for OnRunnerOrphaned to deregister.
 	// Refuse missing, non-assigned, and differently bound rows.
-	SetRunnerID(ctx context.Context, vmid int, runnerID int64) error
+	SetRunnerID(ctx context.Context, assignment *VM, runnerID int64) error
+	ReleaseUnbound(ctx context.Context, assignment *VM) error
 
 	// StampJobMetadata records per-job metadata (org, repo,
 	// priority class) on the row without changing state. Called
@@ -200,12 +202,8 @@ type Manager interface {
 	// MarkJobCompleted releases only the registration identified by the listener.
 	MarkJobCompleted(ctx context.Context, vmid int, runnerID int64) error
 
-	// PromoteToRunning is the reconciler-side equivalent of MarkRunning:
-	// when GitHub reports a runner as busy but our DB still shows the row
-	// as Assigned (because the listener-side JobStarted was lost), this
-	// catches us up. Also accepts Hot → Running for the case where a job
-	// got assigned before we even saw the transition. Idempotent.
-	PromoteToRunning(ctx context.Context, vmid int, runnerID, jobID int64) error
+	// PromoteToRunning catches up a missed start for an already bound assignment.
+	PromoteToRunning(ctx context.Context, row RowSnapshot, runnerID int64) error
 
 	// DestroyObserved discards stale decisions from the GitHub reconciler.
 	DestroyObserved(ctx context.Context, row RowSnapshot, reason string) error

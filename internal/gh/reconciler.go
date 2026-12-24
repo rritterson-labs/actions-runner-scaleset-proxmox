@@ -232,6 +232,11 @@ func (r *Reconciler) Tick(ctx context.Context) error {
 	ctx, span := tracer.Start(ctx, "gh.Reconciler.Tick")
 	defer span.End()
 
+	// Only apply the response to rows that already existed at request time.
+	before, err := r.pool.ListRows(ctx)
+	if err != nil {
+		return fmt.Errorf("snapshot rows: %w", err)
+	}
 	runners, truncated, err := r.listOurRunners(ctx)
 	if err != nil {
 		span.RecordError(err)
@@ -250,7 +255,7 @@ func (r *Reconciler) Tick(ctx context.Context) error {
 		attribute.Int("db.rows", len(rows)),
 	)
 
-	r.applyMatrix(ctx, rows, runners)
+	r.applyMatrix(ctx, before, runners, truncated)
 	r.cleanupOrphanRunners(ctx, rows, runners, truncated)
 
 	if r.prov != nil {
@@ -460,17 +465,13 @@ type transitionKey struct {
 // grace returns the row-age threshold the action waits on; nil means
 // "no time gate". Reading it through Config means a per-cell decision
 // lives next to the rest of the cell definition.
-//
-// promoteMsg and promoteWarn shape the log line emitted on promote —
-// preserved verbatim from the prior reconcile{Assigned,Hot} so log
-// consumers see no churn.
 type transitionAction struct {
 	op           transitionOp
 	destroyMsg   string
 	mismatchKind string
 	promoteMsg   string
-	promoteWarn  bool
-	grace        func(Config) time.Duration
+
+	grace func(Config) time.Duration
 }
 
 // stateTransitionTable is the authoritative (dbState, ghLabel) → action
@@ -535,16 +536,8 @@ var stateTransitionTable = map[transitionKey]transitionAction{
 	{dbState: "recycling", ghLabel: "offline"}: {op: opNoop},
 	{dbState: "recycling", ghLabel: "missing"}: {op: opNoop},
 
-	// hot: pre-JIT pool. Only the busy-without-promote case is
-	// actionable; missing/offline/idle are the expected pre-handshake
-	// states and the pool's own age-based recycle handles a stalled
-	// hot row.
-	{dbState: "hot", ghLabel: "busy"}: {
-		op:           opPromote,
-		promoteMsg:   "reconcile: hot row observed as busy on GitHub; promoting",
-		promoteWarn:  true,
-		mismatchKind: "promote_running",
-	},
+	// A name match alone cannot bind a pre-JIT worker.
+	{dbState: "hot", ghLabel: "busy"}:    {op: opNoop},
 	{dbState: "hot", ghLabel: "idle"}:    {op: opNoop},
 	{dbState: "hot", ghLabel: "offline"}: {op: opNoop},
 	{dbState: "hot", ghLabel: "missing"}: {op: opNoop},
@@ -553,11 +546,11 @@ var stateTransitionTable = map[transitionKey]transitionAction{
 // applyMatrix walks each row, looks up its (dbState, ghLabel) cell in
 // [stateTransitionTable], and fires the cell's action. The transition
 // table is the documentation for the reconciler's behaviour.
-func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, runners map[string]pool.RunnerInfo) {
+func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, runners map[string]pool.RunnerInfo, truncated bool) {
 	now := r.now()
 	for _, row := range rows {
 		gr, present := runners[row.Name]
-		if present && row.RunnerID > 0 && row.RunnerID != gr.ID {
+		if (!present && truncated) || (present && row.RunnerID > 0 && row.RunnerID != gr.ID) {
 			continue
 		}
 		ghLabel := ghStateLabel(gr, present)
@@ -572,11 +565,10 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 		}
 		switch action.op { //nolint:exhaustive // opNoop is short-circuited above
 		case opPromote:
-			if action.promoteWarn {
-				r.log.Warn(action.promoteMsg, "vmid", row.VMID, "runner_id", gr.ID)
-			} else {
-				r.log.Info(action.promoteMsg, "vmid", row.VMID, "runner_id", gr.ID)
+			if row.RunnerID <= 0 {
+				continue
 			}
+			r.log.Info(action.promoteMsg, "vmid", row.VMID, "runner_id", gr.ID)
 			r.promoteToRunning(ctx, row, gr.ID)
 			if action.mismatchKind != "" {
 				r.recordMismatch(row.State, ghLabel, action.mismatchKind)
@@ -593,7 +585,7 @@ func (r *Reconciler) applyMatrix(ctx context.Context, rows []pool.RowSnapshot, r
 // effect — so we surface it via warn-level log AND a metric (which is
 // suitable for on-call alerting) instead of discarding the error.
 func (r *Reconciler) promoteToRunning(ctx context.Context, row pool.RowSnapshot, runnerID int64) {
-	if err := r.pool.PromoteToRunning(ctx, row.VMID, runnerID, row.JobID); err != nil {
+	if err := r.pool.PromoteToRunning(ctx, row, runnerID); err != nil {
 		r.log.Warn("reconcile: promote to running failed",
 			"vmid", row.VMID, "runner_id", runnerID, "db_state", row.State, "err", err)
 		if r.metrics != nil {
@@ -621,6 +613,7 @@ func (r *Reconciler) cleanupOrphanRunners(ctx context.Context, rows []pool.RowSn
 		known[row.Name] = struct{}{}
 	}
 	r.pruneOrphanTracking(known, runners, truncated)
+	var inventory provisioner.GuestInventory
 
 	now := r.now()
 	for name, gr := range runners {
@@ -635,6 +628,22 @@ func (r *Reconciler) cleanupOrphanRunners(ctx context.Context, rows []pool.RowSn
 		}
 		if now.Sub(firstSeen) < r.cfg.OrphanGrace {
 			// Still within grace; give the next tick a chance to match.
+			continue
+		}
+		// GitHub can still report busy after the worker was removed and
+		// deregistration failed. Check guest inventory before retrying.
+		if r.prov == nil || gr.ID <= 0 {
+			continue
+		}
+		if inventory.CanReap == nil {
+			var err error
+			inventory, err = r.prov.GuestInventory(ctx)
+			if err != nil || inventory.CanReap == nil {
+				r.log.Warn("reconcile: no guest inventory, skipping orphan removal", "err", err)
+				return
+			}
+		}
+		if !inventory.CanReap(name) {
 			continue
 		}
 		r.log.Info("reconcile: orphan github runner; removing",

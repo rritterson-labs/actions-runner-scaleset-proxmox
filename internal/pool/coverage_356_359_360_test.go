@@ -267,9 +267,9 @@ func TestStampJobMetadata_ConcurrentDistinctJobs_NoHybrid(t *testing.T) {
 	seedHot(t, st, 1) // vmid 20000
 	mgr := newTestManager(t, st, &fakeProv{}, Config{HotSize: 1})
 
-	_, acquireErr := mgr.Acquire(context.Background(), 42, 0)
+	a, acquireErr := mgr.Acquire(context.Background(), 42, 0)
 	require.NoError(t, acquireErr)
-	require.NoError(t, mgr.SetRunnerID(context.Background(), 20000, 1))
+	require.NoError(t, mgr.SetRunnerID(context.Background(), a, 1))
 	metaA := JobMetadata{RunnerID: 1, Org: "orgA", Repo: "orgA/repoA", PriorityClass: "classA"}
 	metaB := JobMetadata{RunnerID: 1, Org: "orgB", Repo: "orgB/repoB", PriorityClass: "classB"}
 

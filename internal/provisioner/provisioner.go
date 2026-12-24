@@ -164,6 +164,7 @@ type Provisioner interface {
 	InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) error
 	ReadJITConfig(ctx context.Context, vm *VM) ([]byte, error)
 	ListOwnedVMs(ctx context.Context) ([]*VM, error)
+	GuestInventory(ctx context.Context) (GuestInventory, error)
 
 	// SnapshotCreate takes a named snapshot of the VM and waits for the
 	// task to settle. The pool manager calls it once right after Clone
@@ -276,12 +277,7 @@ type Options struct {
 // New constructs a Proxmox-backed Provisioner. It performs a one-time
 // scan of the cluster to locate the template VMID and caches the result.
 //
-// vmNamePrefix is used during ListOwnedVMs as a belt-and-suspenders
-// fallback to detect orphans whose tag-apply step failed mid-clone (the
-// canonical "Proxmox clone returned but the orchestrator crashed before
-// applying our owner tag" failure mode). The go-proxmox library v0.7.0
-// doesn't support tags-at-clone-time, so we can't make clone+tag fully
-// atomic — name-prefix + VMID-range matching plugs the gap.
+// vmNamePrefix and the decimal VMID must exactly match a worker name.
 //
 // The provided ctx governs the ttlcache background eviction goroutines
 // that prune stale in-flight clone and recently-destroyed entries.
@@ -1097,6 +1093,32 @@ func (p *pmox) WaitReady(ctx context.Context, vm *VM, timeout time.Duration) err
 		return fmt.Errorf("await guest agent: %w", classifyProxmoxError(err))
 	}
 	return nil
+}
+
+// GuestInventory includes foreign guests and templates independently of
+// ownership. Never allocate their IDs or reap their GitHub registrations.
+type GuestInventory struct {
+	Occupied map[int]bool
+	CanReap  func(string) bool
+}
+
+func (p *pmox) GuestInventory(ctx context.Context) (GuestInventory, error) {
+	var resources proxmox.ClusterResources
+	if err := p.cli.Get(ctx, "/cluster/resources", &resources); err != nil {
+		return GuestInventory{}, err
+	}
+	occupied := make(map[int]bool)
+	names := make(map[string]bool)
+	for _, r := range resources {
+		if r.Type == "qemu" || r.Type == "lxc" {
+			occupied[int(r.VMID)] = true //nolint:gosec // bounded Proxmox VMID
+			names[r.Name] = true
+		}
+	}
+	return GuestInventory{Occupied: occupied, CanReap: func(name string) bool {
+		id, err := strconv.Atoi(strings.TrimPrefix(name, p.vmNamePrefix))
+		return err == nil && p.workerNameMatches(id, name) && !occupied[id] && !names[name]
+	}}, nil
 }
 
 // ListOwnedVMs returns only fully identified workers. An interrupted clone

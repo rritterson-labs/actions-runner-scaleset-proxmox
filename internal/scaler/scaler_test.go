@@ -171,13 +171,17 @@ func (f *fakePool) MarkRunning(_ context.Context, vmid int, runnerID int64) erro
 	f.markedRunning = append(f.markedRunning, markedRunningCall{VMID: vmid, RunnerID: runnerID})
 	return f.markRunningErr
 }
-func (f *fakePool) SetRunnerID(_ context.Context, vmid int, runnerID int64) error {
+func (f *fakePool) ReleaseUnbound(ctx context.Context, a *pool.VM) error {
+	return f.MarkCompleted(ctx, a.VMID)
+}
+func (f *fakePool) SetRunnerID(_ context.Context, a *pool.VM, runnerID int64) error {
+	vmid := a.VMID
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.setRunnerIDCalls = append(f.setRunnerIDCalls, markedRunningCall{VMID: vmid, RunnerID: runnerID})
 	return f.setRunnerIDErr
 }
-func (f *fakePool) PromoteToRunning(context.Context, int, int64, int64) error { return nil }
+func (f *fakePool) PromoteToRunning(context.Context, pool.RowSnapshot, int64) error { return nil }
 func (f *fakePool) DestroyObserved(ctx context.Context, row pool.RowSnapshot, reason string) error {
 	return f.ForceDestroy(ctx, row.VMID, reason)
 }
@@ -212,6 +216,9 @@ func (stubProvForScaler) WaitReady(context.Context, *provisioner.VM, time.Durati
 func (stubProvForScaler) InjectJITConfig(context.Context, *provisioner.VM, string) error  { return nil }
 func (stubProvForScaler) ReadJITConfig(context.Context, *provisioner.VM) ([]byte, error) {
 	return nil, nil
+}
+func (stubProvForScaler) GuestInventory(ctx context.Context) (provisioner.GuestInventory, error) {
+	return provisioner.GuestInventory{CanReap: func(string) bool { return true }}, nil
 }
 func (stubProvForScaler) ListOwnedVMs(context.Context) ([]*provisioner.VM, error) { return nil, nil }
 func (stubProvForScaler) PowerState(context.Context, *provisioner.VM) (string, error) {

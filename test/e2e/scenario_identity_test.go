@@ -62,14 +62,20 @@ func TestWorkerOwnership(t *testing.T) {
 	p.SeedVM("pve1", 10005, identityPrefix+"10005", false, []string{tags.Marker, own, other})
 	p.SeedVM("pve1", 10006, identityPrefix+"10007", false, []string{tags.Marker, own})
 	p.SeedVM("pve1", 12004, identityPrefix+"12004", false, []string{tags.Marker, own})
+	// Wait for a genuine orphan to expire in the same sweep as the
+	// conflicting, out-of-range and nested scale-set registrations.
+	for id, suffix := range map[int64]string{801: "10003", 802: "12005", 803: "gpu-10001", 804: "10008", 805: "10007"} {
+		o.FakeGitHub.SetRunner(fakegithub.Runner{ID: id, Name: identityPrefix + suffix, Status: "online", Busy: id == 801})
+	}
 	Start(t, o)
 	require.Eventually(t, func() bool {
 		ids := []int{}
 		for _, vm := range p.Snapshot() {
 			ids = append(ids, vm.VMID)
 		}
-		return slices.Equal(ids, []int{9000, 10001, 10002, 10003, 10005, 10006, 12001, 12002, 12003, 12004})
+		return slices.Contains(o.FakeGitHub.RunnerDeletions(), int64(804)) && slices.Equal(ids, []int{9000, 10001, 10002, 10003, 10005, 10006, 12001, 12002, 12003, 12004})
 	}, 20*time.Second, 100*time.Millisecond, "only the confirmed worker should be reclaimed")
+	require.Equal(t, []int64{804}, o.FakeGitHub.RunnerDeletions())
 }
 
 // After VMID reuse only the current registration may retire the worker.

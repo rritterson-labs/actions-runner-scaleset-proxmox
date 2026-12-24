@@ -754,7 +754,7 @@ func (m *manager) Acquire(ctx context.Context, jobID int64, maxBusy int) (*VM, e
 		attribute.String("vm.node", row.Node),
 	)
 	m.SignalRefill()
-	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: row.Profile}, nil
+	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: row.Profile, AssignedAt: row.StateSince}, nil
 }
 
 // AcquireForProfile is the profile-aware variant of Acquire. An
@@ -800,7 +800,16 @@ func (m *manager) AcquireForProfile(ctx context.Context, jobID int64, profile st
 		attribute.String("vm.node", row.Node),
 	)
 	m.signalProfileRefill(resolved)
-	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: resolved}, nil
+	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: resolved, AssignedAt: row.StateSince}, nil
+}
+
+func (a *VM) unbound(v *store.VM) bool {
+	return v.State == store.StateAssigned && v.RunnerID == 0 && !a.AssignedAt.IsZero() && a.AssignedAt.Equal(v.StateSince)
+}
+
+// ReleaseUnbound handles cancellation or failure before a runner ID is known.
+func (m *manager) ReleaseUnbound(_ context.Context, a *VM) error {
+	return m.markCompleted(a.VMID, a.unbound)
 }
 
 // SetRunnerID stamps RunnerID on the row without changing state. Used by
@@ -808,20 +817,20 @@ func (m *manager) AcquireForProfile(ctx context.Context, jobID int64, profile st
 // id before any job/runner-side transition has a chance to fire — closes
 // the race where a sub-15s job completes before MarkRunning/PromoteToRunning
 // runs and OnRunnerOrphaned then leaks the GitHub registration.
-func (m *manager) SetRunnerID(_ context.Context, vmid int, runnerID int64) error {
+func (m *manager) SetRunnerID(_ context.Context, a *VM, runnerID int64) error {
 	if runnerID <= 0 {
 		return fmt.Errorf("invalid runner id %d", runnerID)
 	}
-	row, err := m.store.Update(vmid, func(v *store.VM) {
-		if v.State == store.StateAssigned && v.RunnerID == 0 {
+	row, err := m.store.Update(a.VMID, func(v *store.VM) {
+		if a.unbound(v) {
 			v.RunnerID = runnerID
 		}
 	})
 	if err != nil {
 		return fmt.Errorf("set runner id: %w", err)
 	}
-	if row.RunnerID != runnerID || row.State != store.StateAssigned {
-		return fmt.Errorf("vm %d no longer awaiting this registration", vmid)
+	if row.RunnerID != runnerID || row.State != store.StateAssigned || !a.AssignedAt.Equal(row.StateSince) {
+		return fmt.Errorf("vm %d no longer awaiting this registration", a.VMID)
 	}
 	return nil
 }
@@ -872,30 +881,18 @@ func (m *manager) MarkRunning(_ context.Context, vmid int, runnerID int64) error
 	return nil
 }
 
-// PromoteToRunning catches up a row to Running when the listener-side
-// JobStarted callback was lost. Accepts both Assigned → Running (the
-// common case) and Hot → Running (the rare case where GitHub assigned a
-// job before we even observed the assignment). A row already past Running
-// is left alone — this method is idempotent.
-func (m *manager) PromoteToRunning(_ context.Context, vmid int, runnerID, jobID int64) error {
-	ok, err := m.store.UpdateStateInIf(vmid,
-		[]store.State{store.StateAssigned, store.StateHot},
-		store.StateRunning,
-		func(v *store.VM) bool { return runnerID > 0 && (v.RunnerID == 0 || v.RunnerID == runnerID) },
-		func(v *store.VM) {
-			v.RunnerID = runnerID
-			if jobID != 0 {
-				v.JobID = jobID
-			}
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("promote to running: %w", err)
+func (row RowSnapshot) matches(v *store.VM) bool {
+	return v.RunnerID == row.RunnerID && string(v.State) == row.State &&
+		v.StateSince.Equal(row.StateSince) && v.CreatedAt.Equal(row.CreatedAt)
+}
+
+// A busy registration observed by name cannot establish ownership on its own.
+func (m *manager) PromoteToRunning(_ context.Context, row RowSnapshot, runnerID int64) error {
+	if runnerID <= 0 || runnerID != row.RunnerID {
+		return nil
 	}
-	if !ok {
-		m.log.Debug("promote to running: no state change applied", "vmid", vmid)
-	}
-	return nil
+	_, err := m.store.UpdateStateInIf(row.VMID, []store.State{store.StateAssigned}, store.StateRunning, row.matches, nil)
+	return err
 }
 
 // ForceDestroy unconditionally transitions a row to Draining and kicks
@@ -915,9 +912,7 @@ func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error
 
 // DestroyObserved limits a delayed reconciliation decision to the same assignment.
 func (m *manager) DestroyObserved(_ context.Context, row RowSnapshot, reason string) error {
-	return m.forceDestroy(row.VMID, reason, func(v *store.VM) bool {
-		return v.RunnerID == row.RunnerID && string(v.State) == row.State && v.StateSince.Equal(row.StateSince) && v.CreatedAt.Equal(row.CreatedAt)
-	})
+	return m.forceDestroy(row.VMID, reason, row.matches)
 }
 
 func (m *manager) forceDestroy(vmid int, reason string, matches func(*store.VM) bool) error {
@@ -2440,10 +2435,14 @@ func (m *manager) prepareClone(profile string, kind store.PoolKind, poweredOn bo
 // happen outside the lock. The defer guarantees release even on
 // panic, which would otherwise wedge every subsequent clone.
 func (m *manager) allocateVMIDAndInsertRow(ctx context.Context, ps *profileState, kind store.PoolKind, node string) (vmid int, name string, templateVMID int, templateClass string, err error) {
+	inventory, err := m.prov.GuestInventory(ctx)
+	if err != nil {
+		return 0, "", 0, "", fmt.Errorf("guest inventory: %w", err)
+	}
 	m.allocMu.Lock()
 	defer m.allocMu.Unlock()
 
-	vmid, err = m.allocateVMID(ctx)
+	vmid, err = m.allocateVMID(ctx, inventory.Occupied)
 	if err != nil {
 		return 0, "", 0, "", fmt.Errorf("allocate vmid: %w", err)
 	}
@@ -3007,7 +3006,7 @@ func metricsProfile(profile string) string {
 // Honours ctx — a cancelled drain (or any other ctx cancellation) is
 // observed at the start of each iteration so a wide range with many
 // recently-destroyed VMIDs can't pin a draining caller.
-func (m *manager) allocateVMID(ctx context.Context) (int, error) {
+func (m *manager) allocateVMID(ctx context.Context, occupied map[int]bool) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -3019,7 +3018,7 @@ func (m *manager) allocateVMID(ctx context.Context) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if _, taken := used[id]; taken {
+		if _, taken := used[id]; taken || occupied[id] {
 			continue
 		}
 		if m.prov.IsRecentlyDestroyed(id, m.cfg.VMIDReuseCooldown) {

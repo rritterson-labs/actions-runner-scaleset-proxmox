@@ -460,7 +460,7 @@ func (s *Scaler) provisionAcquired(ctx context.Context, vms []*pool.VM) int {
 	for _, vmObj := range vms {
 		vmObj := vmObj
 		if err := sem.Acquire(ctx, 1); err != nil {
-			if mcErr := s.pool.MarkCompleted(ctx, vmObj.VMID); mcErr != nil {
+			if mcErr := s.pool.ReleaseUnbound(ctx, vmObj); mcErr != nil {
 				s.log.Warn("mark completed failed during cancel", "vmid", vmObj.VMID, "err", mcErr)
 			}
 			continue
@@ -499,22 +499,25 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 		if s.metrics != nil {
 			s.metrics.GitHubErrors.WithLabelValues(s.cfg.ScaleSetName, "generate_jit").Inc()
 		}
-		if mcErr := s.pool.MarkCompleted(ctx, vmObj.VMID); mcErr != nil {
+		if mcErr := s.pool.ReleaseUnbound(ctx, vmObj); mcErr != nil {
 			s.log.Warn("mark completed failed after jit generation error", "vmid", vmObj.VMID, "err", mcErr)
 		}
 		return false
 	}
 
 	var runnerID int64
-	if jitCfg.Runner != nil {
+	if jitCfg.Runner != nil && jitCfg.Runner.Name == vmObj.Name && jitCfg.Runner.RunnerScaleSetID == s.cfg.ScaleSetID {
 		runnerID = int64(jitCfg.Runner.ID)
 	}
 	// Never deliver credentials unless this assignment owns the registration.
 	if runnerID <= 0 {
-		s.log.Error("jit response missing runner id", "vmid", vmObj.VMID)
+		s.log.Error("jit response missing matching runner identity", "vmid", vmObj.VMID)
+		if err := s.pool.ReleaseUnbound(ctx, vmObj); err != nil {
+			s.log.Warn("release unbound worker failed", "err", err)
+		}
 		return false
 	}
-	if err := s.pool.SetRunnerID(ctx, vmObj.VMID, runnerID); err != nil {
+	if err := s.pool.SetRunnerID(ctx, vmObj, runnerID); err != nil {
 		s.log.Warn("cannot bind runner id", "vmid", vmObj.VMID, "runner_id", runnerID, "err", err)
 		s.removeMintedRunner(ctx, runnerID)
 		return false
@@ -571,6 +574,10 @@ func (s *Scaler) cleanupStaleRunnerByName(name string) {
 	}
 	if existing == nil {
 		// "not found" is the common case.
+		return
+	}
+	if existing.ID <= 0 || existing.Name != name || existing.RunnerScaleSetID != s.cfg.ScaleSetID {
+		s.log.Warn("skipping conflicting registration", "name", name)
 		return
 	}
 	if err := s.gh.RemoveRunner(ctx, int64(existing.ID)); err != nil {
