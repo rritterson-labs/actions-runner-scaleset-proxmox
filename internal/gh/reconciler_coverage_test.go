@@ -204,7 +204,7 @@ func TestSweepProxmoxOrphans_ExternallyDeletedVM(t *testing.T) {
 		owned:      []*provisioner.VM{{VMID: 4009, Node: "pve1", Name: "gh-runner-test-4009"}},
 		destroyErr: provisioner.ErrVMNotFound,
 	}
-	mgr := &fakeManager{rows: nil}
+	mgr := &fakeManager{orphanProv: prov}
 	r, err := New(baseCfg(), newTestClient(t, srv), mgr, prov, silentLogger(), nil)
 	require.NoError(t, err)
 

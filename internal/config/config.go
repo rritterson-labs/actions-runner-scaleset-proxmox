@@ -349,6 +349,8 @@ type ScaleSetConfig struct {
 	Labels               []string `yaml:"labels"`
 	RunnerGroup          string   `yaml:"runner_group"`
 	MaxConcurrentRunners int      `yaml:"max_concurrent_runners" validate:"gte=0,lte=1000000"`
+	// MaxAllocatedWorkers caps all worker slots through confirmed deletion. Zero disables this limit.
+	MaxAllocatedWorkers int `yaml:"max_allocated_workers,omitempty" validate:"gte=0,lte=1000000"`
 }
 
 // ScaleSetEntry is one scale set within a multi-scaleset config
@@ -372,6 +374,8 @@ type ScaleSetEntry struct {
 	// only say gte=0 because that rule is cross-field; see
 	// validateProfiles for the real check and its error message.
 	MaxConcurrentRunners int `yaml:"max_concurrent_runners" validate:"gte=0,lte=1000000"`
+	// MaxAllocatedWorkers caps all worker slots through confirmed deletion. Zero disables this limit.
+	MaxAllocatedWorkers int `yaml:"max_allocated_workers,omitempty" validate:"gte=0,lte=1000000"`
 
 	// Scope is the GitHub registration target for this scale
 	// set. Exactly one of Scope.Org or Scope.Repo must be set;
@@ -413,6 +417,7 @@ func (e ScaleSetEntry) asScaleSetConfig() ScaleSetConfig {
 		Labels:               e.Labels,
 		RunnerGroup:          e.RunnerGroup,
 		MaxConcurrentRunners: e.MaxConcurrentRunners,
+		MaxAllocatedWorkers:  e.MaxAllocatedWorkers,
 	}
 }
 
@@ -1184,7 +1189,7 @@ func loadInto(yamlProvider koanf.Provider) (*Config, error) {
 	// at load before ApplyDefaults silently merges them.
 	if len(cfg.Scalesets) > 0 {
 		var mixed []string
-		if cfg.ScaleSet.Name != "" || cfg.ScaleSet.MaxConcurrentRunners != 0 {
+		if cfg.ScaleSet.Name != "" || cfg.ScaleSet.MaxConcurrentRunners != 0 || cfg.ScaleSet.MaxAllocatedWorkers != 0 {
 			mixed = append(mixed, "scaleset:")
 		}
 		if len(cfg.Profiles) > 0 {
@@ -1439,12 +1444,13 @@ func (c *Config) normalizeScalesets() {
 	//     fields are kept populated as projections of
 	//     Scalesets[0] for backwards-compatible call sites that
 	//     haven't been migrated yet.
-	if len(c.Scalesets) == 0 && (c.ScaleSet.Name != "" || c.ScaleSet.MaxConcurrentRunners != 0) {
+	if len(c.Scalesets) == 0 && (c.ScaleSet.Name != "" || c.ScaleSet.MaxConcurrentRunners != 0 || c.ScaleSet.MaxAllocatedWorkers != 0) {
 		c.Scalesets = []ScaleSetEntry{{
 			Name:                 c.ScaleSet.Name,
 			Labels:               append([]string(nil), c.ScaleSet.Labels...),
 			RunnerGroup:          c.ScaleSet.RunnerGroup,
 			MaxConcurrentRunners: c.ScaleSet.MaxConcurrentRunners,
+			MaxAllocatedWorkers:  c.ScaleSet.MaxAllocatedWorkers,
 			Scope:                c.GitHub.Scope,
 			Profiles:             append([]ProfileConfig(nil), c.Profiles...),
 		}}

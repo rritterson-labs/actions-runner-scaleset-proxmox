@@ -739,6 +739,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 		HotSize:              cfg.Pool.HotSize,
 		WarmSize:             cfg.Pool.WarmSize,
 		MaxConcurrentRunners: effectiveMaxConcurrent(entry.MaxConcurrentRunners),
+		MaxAllocatedWorkers:  entry.MaxAllocatedWorkers,
 		ReconcileInterval:    cfg.Pool.ReconcileInterval.D(),
 		PowerPollInterval:    cfg.Pool.PowerPollInterval.D(),
 		RecycleMode:          cfg.Pool.RecycleMode,

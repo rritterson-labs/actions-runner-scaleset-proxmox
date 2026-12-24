@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/nodecap"
+	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/provisioner"
 )
 
 // Errors returned from Manager methods.
@@ -203,6 +204,9 @@ type Manager interface {
 
 	// PromoteToRunning catches up a missed start for an already bound assignment.
 	PromoteToRunning(ctx context.Context, row RowSnapshot, runnerID int64) error
+
+	// DestroyOrphan accounts for an inventory-only worker through its deletion.
+	DestroyOrphan(ctx context.Context, vm *provisioner.VM) error
 
 	// DestroyObserved discards stale decisions from the GitHub reconciler.
 	DestroyObserved(ctx context.Context, row RowSnapshot, reason string) error

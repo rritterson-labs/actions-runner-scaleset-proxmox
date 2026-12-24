@@ -1002,15 +1002,18 @@ func (p *pmox) Destroy(ctx context.Context, vm *VM) error {
 		}
 		return fmt.Errorf("delete vm: %w", classifyProxmoxError(err))
 	}
+	if task == nil {
+		return errors.New("await delete: missing task ID")
+	}
 	if err := awaitTask(ctx, task, 120); err != nil {
-		// Mid-task 404 → idempotent success (VM disappeared while we
-		// were tearing it down — common with another orchestrator).
-		classified := classifyProxmoxError(err)
-		if errors.Is(classified, ErrVMNotFound) {
-			p.recentlyDestroyed.Set(vm.VMID, time.Now(), ttlcache.DefaultTTL)
-			return nil
-		}
-		return fmt.Errorf("await delete: %w", classified)
+		// A missing task record says nothing about the guest. Retain the
+		// worker slot until retry checks the VM itself or deletion succeeds.
+		return fmt.Errorf("await delete: %w", err)
+	}
+	// The client can return nil for an empty task response. Only an
+	// explicit successful result confirms that qmdestroy completed.
+	if !task.IsSuccessful {
+		return fmt.Errorf("await delete: no successful result for task %s", task.UPID)
 	}
 	// PVE has finished the qmdestroy task. Record the timestamp so the
 	// pool's allocateVMID skips this VMID until the configured cooldown

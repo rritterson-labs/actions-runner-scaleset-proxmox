@@ -180,3 +180,39 @@ func TestDestroyRechecksOwnershipDuringShutdown(t *testing.T) {
 		})
 	}
 }
+
+func TestDestroyMissingTaskIsNotDeletionConfirmation(t *testing.T) {
+	fp := fakeproxmox.New(t, fakeproxmox.Options{})
+	fp.SeedVM("pve1", 10042, "gh-runner-test-10042", true, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
+	var retry, emptyDelete atomic.Bool
+	emptyDelete.Store(true)
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if emptyDelete.Load() && r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/qemu/10042") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":null}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, ":qmdestroy:10042:") && strings.HasSuffix(r.URL.Path, "/status") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"data":null}`))
+			return
+		}
+		if retry.Load() && strings.Contains(r.URL.Path, "/qemu/10042/") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"errors":{"vm":"VM does not exist"}}`))
+			return
+		}
+		fp.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	p := newTestProvisioner(t, proxy, "pve1")
+	vm := &VM{VMID: 10042, Node: "pve1"}
+	require.ErrorContains(t, p.Destroy(t.Context(), vm), "missing task ID")
+	require.False(t, p.IsRecentlyDestroyed(10042, time.Minute))
+	emptyDelete.Store(false)
+	require.ErrorContains(t, p.Destroy(t.Context(), vm), "await delete")
+	require.False(t, p.IsRecentlyDestroyed(10042, time.Minute))
+	retry.Store(true)
+	require.NoError(t, p.Destroy(t.Context(), vm))
+}

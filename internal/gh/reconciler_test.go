@@ -85,6 +85,7 @@ func newTestClient(t *testing.T, srv *httptest.Server) *github.Client {
 // fakeManager records lifecycle calls so tests can assert what the
 // reconciler tried to do.
 type fakeManager struct {
+	orphanProv   *stubProv
 	mu           sync.Mutex
 	rows         []pool.RowSnapshot
 	promoteCalls []promoteCall
@@ -121,6 +122,9 @@ func (f *fakeManager) PromoteToRunning(_ context.Context, row pool.RowSnapshot, 
 	return f.promoteErr
 }
 
+func (f *fakeManager) DestroyOrphan(ctx context.Context, vm *provisioner.VM) error {
+	return f.orphanProv.Destroy(ctx, vm)
+}
 func (f *fakeManager) DestroyObserved(ctx context.Context, row pool.RowSnapshot, reason string) error {
 	return f.ForceDestroy(ctx, row.VMID, reason)
 }
@@ -706,7 +710,7 @@ func TestSweepProxmoxOrphans_RespectsOrphanGrace(t *testing.T) {
 	prov := &stubProv{
 		owned: []*provisioner.VM{{VMID: 4001, Node: "pve1", Name: "gh-runner-test-4001"}},
 	}
-	mgr := &fakeManager{rows: nil}
+	mgr := &fakeManager{orphanProv: prov}
 	r, err := New(baseCfg(), newTestClient(t, srv), mgr, prov, silentLogger(), nil)
 	require.NoError(t, err)
 
@@ -751,7 +755,7 @@ func TestSweepProxmoxOrphans_PreservesEntryWhenDestroyFails(t *testing.T) {
 		owned:      []*provisioner.VM{{VMID: 4003, Node: "pve1", Name: "gh-runner-test-4003"}},
 		destroyErr: errors.New("transient PVE failure"),
 	}
-	mgr := &fakeManager{rows: nil}
+	mgr := &fakeManager{orphanProv: prov}
 	r, err := New(baseCfg(), newTestClient(t, srv), mgr, prov, silentLogger(), nil)
 	require.NoError(t, err)
 
@@ -792,7 +796,7 @@ func TestSweepProxmoxOrphans_ClearsEntryWhenVMReappearsInStore(t *testing.T) {
 	prov := &stubProv{
 		owned: []*provisioner.VM{{VMID: 4002, Node: "pve1", Name: "gh-runner-test-4002"}},
 	}
-	mgr := &fakeManager{rows: nil}
+	mgr := &fakeManager{orphanProv: prov}
 	r, err := New(baseCfg(), newTestClient(t, srv), mgr, prov, silentLogger(), nil)
 	require.NoError(t, err)
 

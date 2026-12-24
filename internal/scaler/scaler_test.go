@@ -182,6 +182,7 @@ func (f *fakePool) SetRunnerID(_ context.Context, a *pool.VM, runnerID int64) er
 	return f.setRunnerIDErr
 }
 func (f *fakePool) PromoteToRunning(context.Context, pool.RowSnapshot, int64) error { return nil }
+func (f *fakePool) DestroyOrphan(context.Context, *provisioner.VM) error            { return nil }
 func (f *fakePool) DestroyObserved(ctx context.Context, row pool.RowSnapshot, reason string) error {
 	return f.ForceDestroy(ctx, row.VMID, reason)
 }

@@ -209,3 +209,18 @@ func TestCapacity_RejectsOutOfRangeKnobs(t *testing.T) {
 		})
 	}
 }
+
+func TestAllocatedWorkerLimit(t *testing.T) {
+	t.Parallel()
+	cfg, err := config.Parse(capacityCfg("1\n  max_allocated_workers: 1", capacityOn, "2", "4096"))
+	require.NoError(t, err)
+	require.Equal(t, 1, cfg.Scalesets[0].MaxAllocatedWorkers)
+	require.Equal(t, 1, cfg.ScaleSet.MaxAllocatedWorkers)
+	multi := strings.Replace(validMultiScalesetYAML, "max_concurrent_runners: 10", "max_concurrent_runners: 10\n    max_allocated_workers: 5", 1)
+	cfg, err = config.Parse([]byte(multi))
+	require.NoError(t, err)
+	require.Equal(t, 5, cfg.Scalesets[0].MaxAllocatedWorkers)
+	require.Zero(t, cfg.Scalesets[1].MaxAllocatedWorkers)
+	_, err = config.Parse(capacityCfg("1\n  max_allocated_workers: -1", capacityOn, "2", "4096"))
+	require.Error(t, err)
+}
