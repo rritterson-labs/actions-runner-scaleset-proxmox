@@ -806,3 +806,75 @@ func TestMarkCompletedRacesAcquire_NoStateCorruption(t *testing.T) {
 			"VMID %d transitioned back to Assigned after MarkCompleted — would double-assign on next Acquire", row.VMID)
 	}
 }
+
+func TestAllocationLimitSerializesProfilesAndPools(t *testing.T) {
+	t.Parallel()
+	st := newTestStore(t)
+	mgr := newTestManager(t, st, &fakeProv{}, Config{
+		MaxAllocatedWorkers: 1,
+		Profiles:            []ProfileSettings{{Name: "large"}, {Name: "small"}},
+	})
+	defer mgr.Close()
+	start := make(chan struct{})
+	const attempts = 32
+	results := make(chan error, attempts)
+	for i := range attempts {
+		go func() {
+			<-start
+			profile := []string{"large", "small"}[i%2]
+			kind := []store.PoolKind{store.PoolKindHot, store.PoolKindWarm}[(i/2)%2]
+			_, _, _, _, err := mgr.allocateVMIDAndInsertRow(t.Context(), mgr.profileOf(profile), kind, "pve1")
+			results <- err
+		}()
+	}
+	close(start)
+	wins := 0
+	for range attempts {
+		if err := <-results; err == nil {
+			wins++
+		} else {
+			require.ErrorIs(t, err, errAllocationLimit)
+		}
+	}
+	require.Equal(t, 1, wins)
+	rows, err := st.List()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, store.StateProvisioning, rows[0].State)
+}
+
+func TestAllocationLimitCountsEveryStateAndDeduplicatesInventory(t *testing.T) {
+	t.Parallel()
+	for _, state := range store.AllStates {
+		t.Run(string(state), func(t *testing.T) {
+			st := newTestStore(t)
+			mgr := newTestManager(t, st, &fakeProv{}, Config{MaxAllocatedWorkers: 2})
+			defer mgr.Close()
+			require.NoError(t, st.Insert(&store.VM{VMID: 10000, Name: "worker", Node: "pve1", PoolKind: store.PoolKindHot, State: state}))
+			// Tracked guest appears twice. The template is outside the reserved range.
+			id, err := mgr.allocateVMID(t.Context(), map[int]bool{9000: true, 10000: true})
+			require.NoError(t, err)
+			require.Equal(t, 10001, id)
+			// A second guest visible only in inventory and a row visible only
+			// in the store together occupy the whole budget.
+			_, err = mgr.allocateVMID(t.Context(), map[int]bool{10001: true})
+			require.ErrorIs(t, err, errAllocationLimit)
+		})
+	}
+}
+
+func TestAllocationLimitSurvivesDeleteFailure(t *testing.T) {
+	t.Parallel()
+	st := newTestStore(t)
+	fp := &fakeProv{destroyErr: errors.New("destroy task failed")}
+	mgr := newTestManager(t, st, fp, Config{MaxAllocatedWorkers: 1})
+	defer mgr.Close()
+	require.NoError(t, st.Insert(&store.VM{VMID: 10000, Name: "worker", Node: "pve1", PoolKind: store.PoolKindHot, State: store.StateDestroying}))
+	mgr.destroy(t.Context(), 10000, "pve1")
+	_, err := mgr.allocateVMID(t.Context(), nil)
+	require.ErrorIs(t, err, errAllocationLimit)
+	fp.destroyErr = nil
+	mgr.destroy(t.Context(), 10000, "pve1")
+	_, err = mgr.allocateVMID(t.Context(), nil)
+	require.NoError(t, err)
+}

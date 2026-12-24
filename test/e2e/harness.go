@@ -79,6 +79,7 @@ type Options struct {
 	// capacity admission the static cap is the only bound on the fleet
 	// and config validation requires it.
 	OmitMaxConcurrentRunners bool
+	MaxAllocatedWorkers      int
 
 	// Org is the GitHub org slug the orchestrator registers under.
 	// Defaults to "octocat". The fake accepts any value.
@@ -298,6 +299,7 @@ func Start(t testing.TB, opts Options) *Harness {
 		HotSize:              opts.HotSize,
 		WarmSize:             opts.WarmSize,
 		MaxConcurrentRunners: opts.MaxConcurrentRunners,
+		MaxAllocatedWorkers:  opts.MaxAllocatedWorkers,
 		RecycleMode:          opts.RecycleMode,
 		FirewallEnabled:      opts.FirewallEnabled,
 		ObsAddr:              obsAddr,
@@ -531,6 +533,7 @@ type configValues struct {
 	// OmitMaxConcurrentRunners drops the scaleset's static cap from the
 	// rendered config — the "let memory be the only cap" shape.
 	OmitMaxConcurrentRunners bool
+	MaxAllocatedWorkers      int
 
 	// Cluster mode plumbing. When ClusterMode is "raft" the template
 	// emits the cluster.raft block; otherwise it's omitted
@@ -602,6 +605,7 @@ scaleset:
   name: {{.ScaleSetName}}
   labels: [self-hosted, linux, x64, e2e]
   runner_group: default
+  max_allocated_workers: {{.MaxAllocatedWorkers}}
 {{- if not .OmitMaxConcurrentRunners }}
   max_concurrent_runners: {{.MaxConcurrentRunners}}
 {{- end }}

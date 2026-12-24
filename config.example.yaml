@@ -88,6 +88,9 @@ scaleset:
   labels: [self-hosted, linux, x64, proxmox]
   runner_group: default
   max_concurrent_runners: 50
+  # Optional ceiling across all profiles, including VMs awaiting deletion.
+  # For one disposable worker, set both limits to 1 and hot_size and warm_size to 0.
+  max_allocated_workers: 0           # 0 disables the inventory ceiling
 
 # --- Multi-scaleset shape (issue #1) ---
 # As an alternative to the singular `scaleset:` + top-level

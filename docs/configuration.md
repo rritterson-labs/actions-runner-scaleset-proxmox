@@ -23,6 +23,44 @@ The orchestrator loads `config.yaml` from the path given by `--config`
 | `admin_api:` | Optional admin HTTP API | [operations.md](operations.md#admin-api) |
 | `cluster:` | `standalone` or `raft` leader election | [deployment.md](deployment.md#high-availability-with-raft) |
 
+## Limit allocated workers
+
+For a single disposable worker, merge these keys into the existing configuration.
+
+```yaml
+scaleset:
+  max_concurrent_runners: 1
+  max_allocated_workers: 1
+pool:
+  hot_size: 0
+  warm_size: 0
+```
+
+With multiple scale sets, put `max_allocated_workers` on each `scalesets[]`
+entry that needs a limit. Omission or zero keeps the previous behavior.
+Keep profile and schedule standby targets within the available slots.
+
+The controller checks the limit before each clone across all profiles and
+nodes in that scale set. Each distinct VMID in its reserved range counts
+once if tracked locally or visible in Proxmox inventory. This includes
+provisioning, idle, stopped and deleting workers, plus unrelated guests
+in the range. Keep templates outside the range. Existing workers above a
+new limit block new clones and follow normal cleanup rules.
+
+A stopped VM keeps its slot until deletion succeeds or Proxmox reports it
+missing. A failed delete retains the slot for retry. Memory admission can
+further restrict placement. Watch `scaleset_clone_deferred_allocation_total`
+for attempts blocked by this ceiling.
+
+The limit assumes one active controller per range and visibility into
+that range. It cannot prevent external allocations or see guests hidden
+by insufficient permissions. To reproduce the spare-memory comparison
+with simulated APIs, run
+
+```sh
+go test -race -tags=e2e -count=1 -v -run '^TestWorkerAllocationCeiling$' ./test/e2e
+```
+
 ## Environment variable overrides
 
 Every key is overridable by an environment variable named with the YAML key

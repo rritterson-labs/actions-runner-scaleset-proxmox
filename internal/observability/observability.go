@@ -144,6 +144,9 @@ type Metrics struct {
 	// (and historically did, before the allocMu defer fix).
 	PanicsRecovered *prometheus.CounterVec
 
+	// CloneDeferredAllocation counts deferrals at the scale-set inventory limit.
+	CloneDeferredAllocation *prometheus.CounterVec
+
 	// CloneDeferredCapacity counts clones the reconciler wanted to
 	// dispatch but could not admit because no node had room for the
 	// profile's memory (or, when cpu_overcommit_ratio is set, vCPU)
@@ -417,6 +420,10 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Namespace: ns, Name: "panics_recovered_total",
 			Help: "Panics caught by the pool's async worker recover() guards, by operation. Non-zero rate indicates a real bug — alert on rate(panics_recovered_total[5m]) > 0.",
 		}, []string{"scaleset", "op"}),
+		CloneDeferredAllocation: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns, Name: "clone_deferred_allocation_total",
+			Help: "Clone attempts deferred by the scale set worker allocation limit.",
+		}, []string{"scaleset"}),
 		CloneDeferredCapacity: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: ns, Name: "clone_deferred_capacity_total",
 			Help: "Clones deferred because no node had room for the profile's allocated footprint. Backpressure, not failure — the next reconcile tick retries. node is \"none\" when every candidate was full.",
@@ -449,7 +456,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.PoolDestroyBacklogFull, m.PoolDestroyBacklogDepth,
 		m.PanicsRecovered,
 		m.Recycles, m.RecycleFailures, m.CloneSuppressed,
-		m.CloneDeferredCapacity, m.CapacityEvictions,
+		m.CloneDeferredCapacity, m.CloneDeferredAllocation, m.CapacityEvictions,
 		m.NodeMemoryTotalBytes, m.NodeMemoryCommittedBytes, m.NodeMemoryAvailableBytes,
 		m.Leader,
 	)

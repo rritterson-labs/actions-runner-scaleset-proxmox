@@ -101,6 +101,7 @@ type Config struct {
 	HotSize              int
 	WarmSize             int
 	MaxConcurrentRunners int
+	MaxAllocatedWorkers  int
 	ReconcileInterval    time.Duration
 	VMMaxAge             time.Duration
 	DrainTimeout         time.Duration
@@ -417,6 +418,9 @@ const destroyQueueCap = 16
 
 // NewManager constructs a Manager.
 func NewManager(cfg Config, st *store.Store, prov provisioner.Provisioner, sel nodeselector.Selector, log *slog.Logger, metrics *observability.Metrics) (Manager, error) {
+	if cfg.MaxAllocatedWorkers < 0 {
+		return nil, errors.New("pool: max_allocated_workers must be nonnegative")
+	}
 	cfg.Profiles = normaliseProfiles(cfg)
 	for _, p := range cfg.Profiles {
 		if p.Name == "" {
@@ -2329,7 +2333,13 @@ func (m *manager) prepareClone(profile string, kind store.PoolKind, poweredOn bo
 
 	vmid, name, templateVMID, templateClass, err := m.allocateVMIDAndInsertRow(ctx, ps, kind, node)
 	if err != nil {
-		m.log.Warn("clone: allocate/insert failed", "profile", profileName, "err", err)
+		if errors.Is(err, errAllocationLimit) {
+			if m.metrics != nil {
+				m.metrics.CloneDeferredAllocation.WithLabelValues(m.cfg.ScaleSetName).Inc()
+			}
+		} else {
+			m.log.Warn("clone: allocate/insert failed", "profile", profileName, "err", err)
+		}
 		claim.release()
 		span.End()
 		cancel()
@@ -2791,6 +2801,10 @@ func (m *manager) destroy(ctx context.Context, vmid int, node string) {
 		releaseCancel()
 	}
 
+	if m.cfg.MaxAllocatedWorkers > 0 && deleted != nil {
+		// Retry pending demand once deletion is confirmed and its IP is free.
+		m.SignalRefill()
+	}
 	if runnerID != 0 && m.cfg.OnRunnerOrphaned != nil {
 		// Detach from dctx (which is derived from the worker/drain ctx)
 		// so a force-drain cancellation that arrives after Proxmox
@@ -2968,6 +2982,8 @@ func metricsProfile(profile string) string {
 	return profile
 }
 
+var errAllocationLimit = errors.New("worker allocation limit reached")
+
 // allocateVMID returns the lowest VMID in the configured range that is
 // not already claimed by an existing row AND has not been destroyed
 // within VMIDReuseCooldown. The cooldown check protects against a
@@ -2985,6 +3001,21 @@ func (m *manager) allocateVMID(ctx context.Context, occupied map[int]bool) (int,
 	used, err := m.store.UsedVMIDs(m.cfg.VMIDRange.Min, m.cfg.VMIDRange.Max)
 	if err != nil {
 		return 0, err
+	}
+	// Under allocMu the next provisioning row reserves its slot before any
+	// sibling can check the limit. Count every state, including failed deletes.
+	// Merge the reserved range's inventory by ID so untracked guests also
+	// consume a slot, without counting a tracked guest twice.
+	if limit := m.cfg.MaxAllocatedWorkers; limit > 0 {
+		count := len(used)
+		for id, present := range occupied {
+			if _, tracked := used[id]; !tracked && present && id >= m.cfg.VMIDRange.Min && id <= m.cfg.VMIDRange.Max {
+				count++
+			}
+		}
+		if count >= limit {
+			return 0, errAllocationLimit
+		}
 	}
 	for id := m.cfg.VMIDRange.Min; id <= m.cfg.VMIDRange.Max; id++ {
 		if err := ctx.Err(); err != nil {
