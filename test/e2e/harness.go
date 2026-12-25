@@ -9,6 +9,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"text/template"
 	"time"
@@ -78,8 +81,9 @@ type Options struct {
 	// generated config entirely. Only valid alongside Capacity: without
 	// capacity admission the static cap is the only bound on the fleet
 	// and config validation requires it.
-	OmitMaxConcurrentRunners bool
-	MaxAllocatedWorkers      int
+	OmitMaxConcurrentRunners           bool
+	MaxAllocatedWorkers                int
+	RunnerGeneration, RunnerSnippetDir string
 
 	// Org is the GitHub org slug the orchestrator registers under.
 	// Defaults to "octocat". The fake accepts any value.
@@ -272,10 +276,7 @@ func Start(t testing.TB, opts Options) *Harness {
 		}
 	}
 
-	// Pre-bind two ports so we know where to point readiness probes
-	// and admin client traffic. There's a tiny TOCTOU race between
-	// closing the probe listener and the orchestrator binding — small
-	// enough not to matter in a single-process test runner.
+	// Select distinct addresses for readiness probes and admin traffic.
 	var (
 		obsAddr   string
 		adminAddr string
@@ -300,6 +301,8 @@ func Start(t testing.TB, opts Options) *Harness {
 		WarmSize:             opts.WarmSize,
 		MaxConcurrentRunners: opts.MaxConcurrentRunners,
 		MaxAllocatedWorkers:  opts.MaxAllocatedWorkers,
+		RunnerGeneration:     opts.RunnerGeneration,
+		RunnerSnippetDir:     opts.RunnerSnippetDir,
 		RecycleMode:          opts.RecycleMode,
 		FirewallEnabled:      opts.FirewallEnabled,
 		ObsAddr:              obsAddr,
@@ -483,17 +486,37 @@ func (h *Harness) AdminRequest(t testing.TB, method, path string, body io.Reader
 // Helpers
 // ---------------------------------------------------------------------------
 
-// pickAddr returns "127.0.0.1:N" with a port the OS just told us is
-// free. There's a TOCTOU race: another process could grab the port
-// between the close and the orchestrator's listen. In a single-process
-// test runner that's vanishingly rare.
+// The app opens listeners by address. Asking for :0 and closing the
+// reservation let parallel harnesses and httptest reuse an address
+// before app.Run could bind it. Give each call a different candidate
+// below the Linux CI ephemeral range. Probe for unrelated local services.
+// As before, this does not reserve the port against another process.
+var harnessPort atomic.Uint32
+
 func pickAddr(t testing.TB) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	addr, err := nextHarnessAddr(t.Context())
 	require.NoError(t, err)
-	addr := l.Addr().String()
-	_ = l.Close()
 	return addr
+}
+
+func nextHarnessAddr(ctx context.Context) (string, error) {
+	var lc net.ListenConfig
+	for {
+		n := harnessPort.Add(1)
+		if n > 12000 {
+			return "", errors.New("exhausted test ports")
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", 18000+(os.Getpid()+int(n))%12000)
+		ln, err := lc.Listen(ctx, "tcp", addr)
+		if errors.Is(err, syscall.EADDRINUSE) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return addr, ln.Close()
+	}
 }
 
 // PickAdminAddrs returns n free 127.0.0.1 ports — used by raft cluster
@@ -532,8 +555,9 @@ type configValues struct {
 
 	// OmitMaxConcurrentRunners drops the scaleset's static cap from the
 	// rendered config — the "let memory be the only cap" shape.
-	OmitMaxConcurrentRunners bool
-	MaxAllocatedWorkers      int
+	OmitMaxConcurrentRunners           bool
+	MaxAllocatedWorkers                int
+	RunnerGeneration, RunnerSnippetDir string
 
 	// Cluster mode plumbing. When ClusterMode is "raft" the template
 	// emits the cluster.raft block; otherwise it's omitted
@@ -616,13 +640,15 @@ proxmox:
   auth:
     token_id: scaleset@pve!automation
   template_vmid: 9000
+  runner_snippet_dir: "{{.RunnerSnippetDir}}"
+  runner_generation: "{{.RunnerGeneration}}"
   vmid_range: { min: 10000, max: 10999 }
   storage:
     disk: local-lvm
     snippets: local
   network:
     bridge: vmbr0
-    vlan_tag: 0
+    vlan_tag: {{if .RunnerGeneration}}123{{else}}0{{end}}
   clone:
     linked: true
 {{- if .FirewallEnabled }}
@@ -639,7 +665,7 @@ pool:
   reconcile_interval: 100ms
   vm_max_age: 24h
   drain_timeout: 5s
-  boot_max_attempts: 3
+  boot_max_attempts: {{if .RunnerGeneration}}1{{else}}3{{end}}
   power_poll_interval: 100ms
   # 10m cooldown so the lowest-free VMID allocator does NOT reuse a
   # just-destroyed VMID inside a single test. Test runner-table

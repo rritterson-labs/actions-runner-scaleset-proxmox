@@ -478,18 +478,43 @@ func (s *Scaler) provisionAcquired(ctx context.Context, vms []*pool.VM) int {
 	return int(delivered.Load())
 }
 
+func matchesAssignment(row pool.RowSnapshot, vm *pool.VM, runnerID int64) bool {
+	return row.VMID == vm.VMID && row.Name == vm.Name && row.Node == vm.Node &&
+		row.State == "assigned" && row.StateSince.Equal(vm.AssignedAt) &&
+		!vm.AssignedAt.IsZero() && row.RunnerID == runnerID
+}
+
 // provisionOne handles the per-runner GitHub-side mint + Proxmox-side
 // inject for a single acquired VM. Returns true iff the VM was
 // successfully delivered to GitHub.
 func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
-	// Idempotent self-heal: if a runner with this name already exists
-	// on GitHub (from a previous attempt that failed mid-flight),
-	// deregister it before asking for a fresh JIT config. Without this,
-	// repeated retries against the same VMID accumulate orphan runner
-	// registrations and every subsequent GenerateJitRunnerConfig call
-	// returns 409 "runner already exists", permanently breaking the pool.
-	s.cleanupStaleRunnerByName(vmObj.Name) //nolint:contextcheck // deliberately detached; see function comment
+	// A one-use guest must never displace a previous registration.
+	// Let a name conflict fail the mint and retire this allocation.
+	if vmObj.InstanceID == "" {
+		s.cleanupStaleRunnerByName(vmObj.Name) //nolint:contextcheck // deliberately detached; see function comment
+	}
 
+	worker := &provisioner.VM{VMID: vmObj.VMID, Node: vmObj.Node, Name: vmObj.Name, InstanceID: vmObj.InstanceID, BootID: vmObj.BootID}
+	var runnerID int64
+	worker.AssignmentValid = func(ctx context.Context) bool {
+		rows, err := s.pool.ListRows(ctx)
+		if err != nil {
+			return false
+		}
+		for _, r := range rows {
+			if r.VMID == vmObj.VMID {
+				return matchesAssignment(r, vmObj, runnerID)
+			}
+		}
+		return false
+	}
+	if err := s.prov.RecheckReady(ctx, worker); err != nil {
+		s.log.Warn("worker lost readiness before mint", "vmid", vmObj.VMID, "err", err)
+		if releaseErr := s.pool.ReleaseUnbound(ctx, vmObj); releaseErr != nil {
+			s.log.Warn("release unbound worker failed", "err", releaseErr)
+		}
+		return false
+	}
 	jitCfg, err := s.gh.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{
 		Name:       vmObj.Name,
 		WorkFolder: s.cfg.WorkFolder,
@@ -505,7 +530,6 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 		return false
 	}
 
-	var runnerID int64
 	if jitCfg != nil && jitCfg.Runner != nil && jitCfg.Runner.Name == vmObj.Name && jitCfg.Runner.RunnerScaleSetID == s.cfg.ScaleSetID {
 		runnerID = int64(jitCfg.Runner.ID)
 	}
@@ -523,9 +547,7 @@ func (s *Scaler) provisionOne(ctx context.Context, vmObj *pool.VM) bool {
 		return false
 	}
 
-	if err := s.injectWithRetry(ctx, &provisioner.VM{
-		VMID: vmObj.VMID, Node: vmObj.Node, Name: vmObj.Name,
-	}, jitCfg.EncodedJITConfig); err != nil {
+	if err := s.injectWithRetry(ctx, worker, jitCfg.EncodedJITConfig); err != nil {
 		s.log.Error("jit injection failed (after retries); releasing vm", "vmid", vmObj.VMID, "err", err)
 		// Helper enforces the closed enum on `op` so a future caller
 		// can't blow up Prometheus cardinality silently.
@@ -633,14 +655,9 @@ var defaultInjectRetry = injectRetryConfig{
 	MaxElapsed:          60 * time.Second,
 }
 
-// injectWithRetry calls InjectJITConfig with a longer retry budget than
-// the underlying HTTP transport for the specific "VM is not running"
-// transient error. This error is misleading — Proxmox returns it when
-// the qemu-guest-agent socket is briefly unresponsive (e.g., when
-// in-VM firstboot scripts churn systemd). The VM is usually fine
-// within 10-30s; we retry the inject so an unlucky timing window
-// doesn't burn a VM.
-//
+// injectWithRetry allows transient failures of the read-only guest
+// probe during first boot. The provisioner must never return the
+// retry sentinel after starting a credential write.
 // Retry policy comes from s.injectRetry when non-zero, otherwise
 // defaultInjectRetry.
 func (s *Scaler) injectWithRetry(ctx context.Context, vm *provisioner.VM, jit string) error {

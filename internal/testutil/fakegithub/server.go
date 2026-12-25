@@ -53,6 +53,7 @@ type Runner struct {
 
 // Options configures the fake.
 type Options struct {
+	JITFixture string
 	// InitialRunners are seeded into the server's runner table at
 	// startup. Tests can mutate the table later via SetRunner.
 	InitialRunners []Runner
@@ -88,6 +89,7 @@ type Options struct {
 // Server is the fake GitHub REST API. Construct with New; the embedded
 // httptest.Server provides Close() and a usable URL.
 type Server struct {
+	jitFixture string
 	*httptest.Server
 
 	mu        sync.Mutex
@@ -165,6 +167,7 @@ func New(t testing.TB, opts Options) *Server {
 	t.Helper()
 	specs := normaliseScalesetOptions(opts)
 	s := &Server{
+		jitFixture:          opts.JITFixture,
 		runners:             map[int64]Runner{},
 		scalesets:           make(map[string]*scalesetEntry, len(specs)),
 		scalesetsByID:       make(map[int]*scalesetEntry, len(specs)),

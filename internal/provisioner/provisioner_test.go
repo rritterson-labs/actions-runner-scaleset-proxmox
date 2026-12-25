@@ -139,39 +139,38 @@ func TestAgentFileWrite_AtLimitBoundary(t *testing.T) {
 	}
 }
 
-// TestAgentFileWrite_PropagatesShortWriteFromProxmox locks in #296:
-// when Proxmox replies 200 OK but the response body indicates a short
-// write (some PVE versions report bytes-written in the envelope), the
-// orchestrator must NOT silently treat the write as complete. Today
-// the helper assumes a {"data": null} success; this test pins the
-// observable: a malformed-success envelope still propagates an error
-// rather than continuing into the rename step with a truncated file.
-//
-// The provider library decodes into json.RawMessage and reports OK if
-// the HTTP status is 2xx, so a non-null data envelope today passes
-// through. The test pins the CURRENT behaviour and the assertion
-// flips when a future commit adds short-write detection — at which
-// point the test must be updated to expect rejection. (issue #296)
-func TestAgentFileWrite_PropagatesShortWriteFromProxmox(t *testing.T) {
+func TestAgentFileWrite_ByteCounts(t *testing.T) {
 	t.Parallel()
-	// PVE returns success but with a non-null body shape. The current
-	// implementation accepts any 2xx. The test documents that today's
-	// behaviour and the assertion would invert if short-write detection
-	// is added.
-	srv := mockServer(t, &captured{}, http.StatusOK, `{"data": {"written": 0}}`)
-	defer srv.Close()
-	p := newTestProvisioner(t, srv, "pve1")
-	err := p.agentFileWrite(context.Background(), "pve1", 1, "/x", []byte("hello"))
-	// No short-write detection today: any 2xx passes. Pin it so a
-	// regression that starts treating this as failure is visible.
-	require.NoError(t, err,
-		"current contract: any 2xx response is success; if this fails, short-write detection landed and the test needs updating")
+	for _, tc := range []struct {
+		data string
+		ok   bool
+	}{
+		{`{"written":5}`, true},
+		{`{"written":0}`, false},
+		{`{"written":6}`, false},
+		{`{"written":null}`, false},
+		{`{}`, false},
+	} {
+		t.Run(tc.data, func(t *testing.T) {
+			srv := mockServer(t, &captured{}, http.StatusOK, `{"data":`+tc.data+`}`)
+			defer srv.Close()
+			p := newTestProvisioner(t, srv, "pve1")
+			err := p.agentFileWrite(t.Context(), "pve1", 1, "/x", []byte("hello"))
+			if tc.ok {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "acknowledgment")
+			}
+		})
+	}
 }
 
 const ownedTestConfig = `{"data":{"name":"gh-runner-test-10042","tags":"gh-scaleset;gh-scaleset-owner-test-scaleset"}}`
 
 func serveWorkerLookup(w http.ResponseWriter, r *http.Request) bool {
 	switch {
+	case strings.HasSuffix(r.URL.Path, "/agent/get-osinfo"):
+		_, _ = io.WriteString(w, `{"data":{"result":{"id":"ubuntu"}}}`)
 	case strings.HasSuffix(r.URL.Path, "/config"):
 		_, _ = io.WriteString(w, ownedTestConfig)
 	case strings.HasSuffix(r.URL.Path, "/status"), strings.HasSuffix(r.URL.Path, "/status/current"):
@@ -527,6 +526,9 @@ func TestListOwnedVMs_OneHungNodeDoesNotBlock(t *testing.T) {
 	require.Empty(t, vms, "fast node has no owned VMs")
 	require.Less(t, elapsed, 2*time.Second,
 		"ListOwnedVMs took %s; one hung node should be bounded by listOwnedVMsTimeoutPerNode", elapsed)
+	p.cfg.RunnerGeneration = "pinned"
+	_, err = p.ListOwnedVMs(t.Context())
+	require.Error(t, err, "pilot must reject a partial inventory")
 }
 
 func TestClone_LinkedRejectsCrossNode(t *testing.T) {

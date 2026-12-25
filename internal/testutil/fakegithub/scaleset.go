@@ -549,6 +549,9 @@ func (s *Server) handleGenerateJIT(w http.ResponseWriter, r *http.Request) {
 		"runner_name": body.Name,
 		"scaleset_id": entry.spec.ID,
 	})
+	if s.jitFixture != "" {
+		jitBlob = []byte(s.jitFixture)
+	}
 	writeJSON(w, http.StatusOK, fakeJITRunnerConfig{
 		Runner: fakeRunnerReference{
 			ID:               runnerID,

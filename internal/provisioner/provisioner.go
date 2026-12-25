@@ -9,10 +9,13 @@
 package provisioner
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -75,10 +78,13 @@ var (
 // treats as the default profile). Other call sites that construct VM
 // without a profile context can leave it empty.
 type VM struct {
-	VMID    int
-	Node    string
-	Name    string
-	Profile string
+	InstanceID, BootID string
+	startedAt          time.Time
+	AssignmentValid    func(context.Context) bool
+	VMID               int
+	Node               string
+	Name               string
+	Profile            string
 }
 
 // CloneOptions are passed to [Provisioner.Clone]. NewVMID is allocated by
@@ -161,6 +167,7 @@ type Provisioner interface {
 	Stop(ctx context.Context, vm *VM) error
 	Destroy(ctx context.Context, vm *VM) error
 	WaitReady(ctx context.Context, vm *VM, timeout time.Duration) error
+	RecheckReady(ctx context.Context, vm *VM) error
 	InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) error
 	ReadJITConfig(ctx context.Context, vm *VM) ([]byte, error)
 	ListOwnedVMs(ctx context.Context) ([]*VM, error)
@@ -335,6 +342,49 @@ func newTracker(ttl time.Duration) *ttlcache.Cache[int, time.Time] {
 	)
 }
 
+// guestTransport bypasses retries and redirects during guest delivery.
+// A dropped response may follow a successful write or rename. Require
+// successful HTTP status even if the response body looks valid.
+type guestTransport struct {
+	http.RoundTripper
+	once http.RoundTripper
+}
+
+func (tr guestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	path := req.URL.Path
+	mutation := req.Method == http.MethodPost && (strings.HasSuffix(path, "/agent/file-write") || strings.HasSuffix(path, "/agent/exec"))
+	poll := req.Method == http.MethodGet && strings.HasSuffix(path, "/agent/exec-status")
+	if !mutation && !poll {
+		return tr.RoundTripper.RoundTrip(req)
+	}
+	resp, err := tr.once.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusInternalServerError {
+			return nil, errGuestUnavailable
+		}
+		return nil, fmt.Errorf("guest handoff returned HTTP %d", resp.StatusCode)
+	}
+	// go-proxmox unwraps data and discards sibling errors. Check the
+	// envelope first, including for a successful null file-write reply.
+	const maxAck = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAck+1))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read guest acknowledgment: %w", err)
+	}
+	var envelope map[string]json.RawMessage
+	if len(body) > maxAck || json.Unmarshal(body, &envelope) != nil ||
+		envelope["data"] == nil || envelope["errors"] != nil || envelope["error"] != nil {
+		return nil, fmt.Errorf("invalid guest acknowledgment")
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return resp, nil
+}
+
 // newProxmoxClient builds the underlying HTTP+API-token client.
 //
 // The HTTP transport is wrapped by hashicorp/go-retryablehttp so transient
@@ -384,6 +434,7 @@ func newProxmoxClient(cfg config.ProxmoxConfig) *proxmox.Client {
 	}
 
 	hc := retry.StandardClient()
+	hc.Transport = guestTransport{RoundTripper: hc.Transport, once: tr}
 	return proxmox.NewClient(cfg.Endpoint,
 		proxmox.WithHTTPClient(hc),
 		proxmox.WithAPIToken(cfg.Auth.TokenID, cfg.Auth.TokenSecret),
@@ -592,8 +643,14 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 		configOpts = append(configOpts,
 			nicFirewallPatches(newVM.VirtualMachineConfig, len(opts.NICs))...)
 	}
-	if _, err := newVM.Config(ctx, configOpts...); err != nil {
+	configTask, err := newVM.Config(ctx, configOpts...)
+	if err != nil {
 		return nil, fmt.Errorf("set owner tags / overrides: %w", err)
+	}
+	if p.cfg.RunnerGeneration != "" {
+		if err := awaitTask(ctx, configTask, 120); err != nil {
+			return nil, fmt.Errorf("wait for clone configuration: %w", err)
+		}
 	}
 
 	// Disk resize is a distinct API endpoint (not Config). Apply after
@@ -622,13 +679,17 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 		}
 	}
 
+	worker := &VM{VMID: newID, Node: resultNode, Name: opts.Name}
 	if opts.PoweredOn {
-		if err := p.startInternal(ctx, newVM); err != nil {
+		if err := p.bindSeed(ctx, worker); err != nil {
+			return nil, err
+		}
+		if err := p.startInternal(ctx, newVM, worker.startedAt); err != nil {
 			return nil, err
 		}
 	}
 
-	return &VM{VMID: newID, Node: resultNode, Name: opts.Name}, nil
+	return worker, nil
 }
 
 // applyFirewall attaches the configured datacenter security group to a
@@ -836,7 +897,10 @@ func (p *pmox) Start(ctx context.Context, vm *VM) error {
 			return fmt.Errorf("ensure firewall before start: %w", err)
 		}
 	}
-	return p.startInternal(ctx, pVM)
+	if err := p.bindSeed(ctx, vm); err != nil {
+		return err
+	}
+	return p.startInternal(ctx, pVM, vm.startedAt)
 }
 
 // ensureFirewall verifies that a VM carries the configured sandbox —
@@ -907,12 +971,17 @@ func (p *pmox) ensureFirewall(ctx context.Context, pVM *proxmox.VirtualMachine) 
 	return nil
 }
 
-func (p *pmox) startInternal(ctx context.Context, pVM *proxmox.VirtualMachine) error {
+func (p *pmox) startInternal(ctx context.Context, pVM *proxmox.VirtualMachine, startedAt time.Time) error {
+	if p.cfg.RunnerGeneration != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, startedAt.Add(DefaultStartupBudget))
+		defer cancel()
+	}
 	task, err := pVM.Start(ctx)
 	if err != nil {
 		// If the VM is already running, Proxmox returns an error. Treat as
 		// success since the desired post-condition is met.
-		if isAlreadyRunning(err) {
+		if p.cfg.RunnerGeneration == "" && isAlreadyRunning(err) {
 			return nil
 		}
 		return fmt.Errorf("start vm: %w", err)
@@ -1084,6 +1153,9 @@ func (p *pmox) PowerState(ctx context.Context, vm *VM) (string, error) {
 // so callers can errors.Is against ErrVMNotFound / ErrGuestAgentNotReady
 // regardless of which library internal raised the underlying failure.
 func (p *pmox) WaitReady(ctx context.Context, vm *VM, timeout time.Duration) error {
+	if p.cfg.RunnerGeneration != "" {
+		return p.awaitAdmission(ctx, vm, timeout)
+	}
 	pVM, err := p.getVM(ctx, vm)
 	if err != nil {
 		return classifyProxmoxError(err)
@@ -1138,8 +1210,15 @@ func (p *pmox) ListOwnedVMs(ctx context.Context) ([]*VM, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
+	strict := p.cfg.RunnerGeneration != ""
+	if strict && len(statuses) == 0 {
+		return nil, errors.New("empty node inventory")
+	}
 	var out []*VM
 	for _, ns := range statuses {
+		if ns == nil || ns.Node == "" {
+			return nil, errors.New("incomplete node inventory")
+		}
 		// Per-node timeout so one hung Proxmox node cannot pin the
 		// reconciler's orphan-sweep tick for the full HTTP client
 		// timeout. On timeout we log + skip the node; partial results
@@ -1148,16 +1227,28 @@ func (p *pmox) ListOwnedVMs(ctx context.Context) ([]*VM, error) {
 		node, err := p.cli.Node(nodeCtx, ns.Node)
 		if err != nil {
 			cancel()
+			if strict {
+				return nil, fmt.Errorf("cannot inspect node %s: %w", ns.Node, err)
+			}
 			p.log.Warn("list-owned: get node failed; skipping", "node", ns.Node, "err", err)
 			continue
 		}
 		vms, err := node.VirtualMachines(nodeCtx)
 		cancel()
 		if err != nil {
+			if strict {
+				return nil, fmt.Errorf("cannot enumerate guests on %s: %w", ns.Node, err)
+			}
 			p.log.Warn("list-owned: list vms failed; skipping", "node", ns.Node, "err", err)
 			continue
 		}
+		if strict && vms == nil {
+			return nil, errors.New("missing guest inventory")
+		}
 		for _, v := range vms {
+			if v == nil {
+				return nil, errors.New("incomplete guest inventory")
+			}
 			if vm, keep := p.classifyVM(v, ns.Node); keep {
 				out = append(out, vm)
 			}
