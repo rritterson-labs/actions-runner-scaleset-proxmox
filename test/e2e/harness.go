@@ -9,6 +9,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"text/template"
 	"time"
@@ -273,10 +276,7 @@ func Start(t testing.TB, opts Options) *Harness {
 		}
 	}
 
-	// Pre-bind two ports so we know where to point readiness probes
-	// and admin client traffic. There's a tiny TOCTOU race between
-	// closing the probe listener and the orchestrator binding — small
-	// enough not to matter in a single-process test runner.
+	// Select distinct addresses for readiness probes and admin traffic.
 	var (
 		obsAddr   string
 		adminAddr string
@@ -486,17 +486,37 @@ func (h *Harness) AdminRequest(t testing.TB, method, path string, body io.Reader
 // Helpers
 // ---------------------------------------------------------------------------
 
-// pickAddr returns "127.0.0.1:N" with a port the OS just told us is
-// free. There's a TOCTOU race: another process could grab the port
-// between the close and the orchestrator's listen. In a single-process
-// test runner that's vanishingly rare.
+// The app opens listeners by address. Asking for :0 and closing the
+// reservation let parallel harnesses and httptest reuse an address
+// before app.Run could bind it. Give each call a different candidate
+// below the Linux CI ephemeral range. Probe for unrelated local services.
+// As before, this does not reserve the port against another process.
+var harnessPort atomic.Uint32
+
 func pickAddr(t testing.TB) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	addr, err := nextHarnessAddr(t.Context())
 	require.NoError(t, err)
-	addr := l.Addr().String()
-	_ = l.Close()
 	return addr
+}
+
+func nextHarnessAddr(ctx context.Context) (string, error) {
+	var lc net.ListenConfig
+	for {
+		n := harnessPort.Add(1)
+		if n > 12000 {
+			return "", errors.New("exhausted test ports")
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", 18000+(os.Getpid()+int(n))%12000)
+		ln, err := lc.Listen(ctx, "tcp", addr)
+		if errors.Is(err, syscall.EADDRINUSE) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return addr, ln.Close()
+	}
 }
 
 // PickAdminAddrs returns n free 127.0.0.1 ports — used by raft cluster
