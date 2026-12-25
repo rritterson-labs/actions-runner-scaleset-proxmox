@@ -2,12 +2,20 @@ package provisioner
 
 import (
 	"context"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/luthermonson/go-proxmox"
 	"github.com/stretchr/testify/require"
+
+	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/testutil/fakeproxmox"
 )
 
 func TestReadinessProtocol(t *testing.T) {
@@ -61,4 +69,59 @@ func TestRunnerNIC(t *testing.T) {
 	c.Nets["net1"] = nic
 	_, err = p.runnerMAC(c)
 	require.Error(t, err)
+}
+
+func TestRunnerEnvelope(t *testing.T) {
+	const fixture = `{".runner":"e30=",".credentials":"e30="}`
+	enc := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	require.True(t, runnerEnvelope(enc(fixture)))
+	require.True(t, runnerEnvelope(enc(`{".credentials_rsaparams":"e30=",`+fixture[1:])))
+	for _, bad := range []string{fixture + "{}", `{".runner":"e30="}`, `{".runner":"e30=",` + fixture[1:], `{"../file":"e30=",` + fixture[1:], strings.Replace(fixture, "e30=", "", 1), strings.Replace(fixture, "e30=", "-123", 1), strings.Repeat(" ", 60000) + fixture} {
+		require.False(t, runnerEnvelope(enc(bad)))
+	}
+	require.False(t, runnerEnvelope("-_"))
+}
+
+func TestSeedReadbackAndStartBudget(t *testing.T) {
+	fp := fakeproxmox.New(t, fakeproxmox.Options{})
+	var delayed atomic.Bool
+	original := fp.Config.Handler
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/status/start") {
+			delayed.Store(true)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+			return
+		}
+		original.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	p := newTestProvisioner(t, proxy, "pve1")
+	p.cfg.RunnerGeneration = "pinned"
+	p.cfg.RunnerSnippetDir = t.TempDir()
+	p.cfg.Storage.Snippets = "private"
+	p.cfg.Network.VLANTag = 123
+	p.cfg.Network.Bridge = "vmbr0"
+	fp.SeedVM("pve1", 10042, "gh-runner-test-10042", false, []string{"gh-scaleset", "gh-scaleset-owner-test-scaleset"})
+	for key, value := range map[string]any{"citype": "nocloud", "ciupgrade": 0, "net0": "virtio=02:00:00:00:00:AA,bridge=vmbr0,tag=123,firewall=1"} {
+		require.NoError(t, fp.SetVMConfig(10042, key, value))
+	}
+	vm := &VM{VMID: 10042, Node: "pve1", Name: "gh-runner-test-10042"}
+	ctx := t.Context()
+	require.ErrorContains(t, p.bindSeed(ctx, vm), "marker")
+	require.NoError(t, os.WriteFile(filepath.Join(p.cfg.RunnerSnippetDir, ".runner-storage"), []byte("private\n"), 0600))
+	require.NoError(t, p.bindSeed(ctx, vm))
+	require.NoError(t, p.verifySeed(ctx, vm))
+	require.Error(t, p.bindSeed(ctx, vm))
+	meta := filepath.Join(p.cfg.RunnerSnippetDir, "runner-10042-meta.yaml")
+	require.NoError(t, os.WriteFile(meta, []byte("instance-id: wrong\n"), 0600))
+	require.Error(t, p.verifySeed(ctx, vm))
+	current, err := p.getOwnedVM(ctx, vm)
+	require.NoError(t, err)
+	start := time.Now()
+	require.Error(t, p.startInternal(ctx, current, start.Add(-DefaultStartupBudget+400*time.Millisecond)))
+	require.True(t, delayed.Load())
+	require.Less(t, time.Since(start), 2*time.Second)
 }

@@ -1,0 +1,46 @@
+# Example values only. Verify all site settings and the image generation.
+# Starting the service enables real provisioning. See linux-readiness.md.
+github:
+  auth_mode: app
+  app:
+    client_id: EXAMPLE
+    installation_id: 12345
+    private_key_path: /etc/scaleset/github-app.pem
+  scope:
+    repo: example-org/runner-pilot
+scaleset:
+  name: linux-pilot
+  labels: [linux-pilot]
+  max_concurrent_runners: 1
+  max_allocated_workers: 1
+proxmox:
+  endpoint: https://pve.example.invalid:8006/api2/json
+  insecure_skip_verify: false
+  auth:
+    token_id: runner@pve!pilot
+    # Supply SCALESET_PROXMOX_AUTH_TOKEN_SECRET through the service environment.
+  template_vmid: 9000
+  vmid_range: { min: 10000, max: 10009 }
+  runner_generation: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-123-1"
+  runner_snippet_dir: /srv/runner-snippets
+  storage: { disk: local-lvm, snippets: runner-seeds }
+  network: { bridge: vmbr0, vlan_tag: 123 }
+  clone: { linked: true }
+  firewall: { enabled: true, security_group: runner-pilot }
+nodes:
+  strategy: single
+  single_node: pve1
+pool:
+  hot_size: 0
+  warm_size: 0
+  recycle_mode: destroy
+profiles:
+  - name: linux
+    labels: [linux-pilot]
+    cpu: 4
+    memory_mb: 8192
+    # The disk size and thin storage come from the stopped template.
+observability:
+  http_addr: "127.0.0.1:9100"
+cluster:
+  mode: standalone

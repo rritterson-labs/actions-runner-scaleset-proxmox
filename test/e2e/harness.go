@@ -645,7 +645,7 @@ pool:
   reconcile_interval: 100ms
   vm_max_age: 24h
   drain_timeout: 5s
-  boot_max_attempts: 3
+  boot_max_attempts: {{if .RunnerGeneration}}1{{else}}3{{end}}
   power_poll_interval: 100ms
   # 10m cooldown so the lowest-free VMID allocator does NOT reuse a
   # just-destroyed VMID inside a single test. Test runner-table

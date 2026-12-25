@@ -444,7 +444,7 @@ func NewManager(cfg Config, st *store.Store, prov provisioner.Provisioner, sel n
 		cfg.ReconcileInterval = 10 * time.Second
 	}
 	if cfg.GuestAgentTO <= 0 {
-		cfg.GuestAgentTO = 90 * time.Second
+		cfg.GuestAgentTO = provisioner.DefaultStartupBudget
 	}
 	if cfg.PowerPollInterval <= 0 {
 		cfg.PowerPollInterval = 3 * time.Second
@@ -914,6 +914,9 @@ func (m *manager) ForceDestroy(_ context.Context, vmid int, reason string) error
 // reconciler snapshot excludes draining rows and can also race an insert,
 // so leave any VMID already in the store to its current owner.
 func (m *manager) DestroyOrphan(ctx context.Context, vm *provisioner.VM) error {
+	if m.cfg.RequireFreshBoot {
+		return fmt.Errorf("worker %d has no live lease, external reconciliation required", vm.VMID)
+	}
 	if m.cfg.MaxAllocatedWorkers == 0 {
 		return m.prov.Destroy(ctx, vm)
 	}
@@ -1207,6 +1210,17 @@ func (m *manager) Adopt(ctx context.Context) error {
 		return fmt.Errorf("adopt: list owned vms: %w", err)
 	}
 
+	if len(pmoxVMs) == 0 && m.cfg.RequireFreshBoot {
+		inventory, err := m.prov.GuestInventory(ctx)
+		if err != nil {
+			return fmt.Errorf("adopt: check reserved range: %w", err)
+		}
+		for id, occupied := range inventory.Occupied {
+			if occupied && id >= m.cfg.VMIDRange.Min && id <= m.cfg.VMIDRange.Max {
+				return fmt.Errorf("adopt: occupied worker slot %d requires external reconciliation", id)
+			}
+		}
+	}
 	if len(pmoxVMs) == 0 {
 		return nil
 	}
@@ -2599,7 +2613,8 @@ func (m *manager) markPoisonOrDestroy(row *store.VM) {
 	if ps := m.profileOf(row.Profile); ps != nil {
 		threshold = ps.settings.BootMaxAttempts
 	}
-	if updated.BootAttempts >= threshold {
+	// Never keep a failed single-use guest powered in the poison pool.
+	if !m.cfg.RequireFreshBoot && updated.BootAttempts >= threshold {
 		if _, updErr := m.store.Update(row.VMID, func(v *store.VM) {
 			v.State = store.StatePoison
 			v.StateSince = time.Now()

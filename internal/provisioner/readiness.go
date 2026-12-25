@@ -11,6 +11,9 @@ import (
 	"unicode/utf8"
 )
 
+// DefaultStartupBudget covers the start request, task and all guest boots.
+const DefaultStartupBudget = 90 * time.Second
+
 var (
 	errGuestUnavailable = errors.New("guest handoff returned HTTP 500")
 	bootPattern         = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
@@ -97,6 +100,9 @@ func (p *pmox) awaitAdmission(ctx context.Context, vm *VM, timeout time.Duration
 			return err
 		}
 		if boot != "" {
+			if err := p.verifySeed(ctx, vm); err != nil {
+				return errReport
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -125,7 +131,7 @@ func (p *pmox) RecheckReady(ctx context.Context, vm *VM) error {
 		return errReport
 	}
 	boot, err := p.probe(ctx, vm)
-	if err != nil || boot != vm.BootID || vm.AssignmentValid == nil || !vm.AssignmentValid(ctx) {
+	if err != nil || boot != vm.BootID || p.verifySeed(ctx, vm) != nil || vm.AssignmentValid == nil || !vm.AssignmentValid(ctx) {
 		return errors.New("worker lost readiness")
 	}
 	return ctx.Err()

@@ -50,7 +50,7 @@ func (p *pmox) publishSeed(files map[string]string) error {
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	marker, err := dir.ReadFile(".runner-storage")
 	if err != nil || string(marker) != p.cfg.Storage.Snippets+"\n" {
 		return errors.New("runner snippet storage marker missing or incorrect")
@@ -123,7 +123,7 @@ func (p *pmox) verifySeed(ctx context.Context, vm *VM) error {
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	for name, want := range files {
 		data, err := dir.ReadFile(name)
 		if err != nil || string(data) != want {

@@ -119,6 +119,9 @@ func (p *pmox) InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) er
 	if jitConfig == "" {
 		return fmt.Errorf("inject jit: empty config for vm %d", vm.VMID)
 	}
+	if p.cfg.RunnerGeneration != "" && !runnerEnvelope(jitConfig) {
+		return fmt.Errorf("invalid single-use runner envelope")
+	}
 	if !jitConfigPattern.MatchString(jitConfig) {
 		return fmt.Errorf("inject jit: config for vm %d does not match expected base64 form (chars outside [A-Za-z0-9+/=_-])", vm.VMID)
 	}
@@ -364,4 +367,38 @@ func (p *pmox) agentFileWrite(ctx context.Context, node string, vmid int, path s
 	}
 	p.log.Debug("agent file-write ok", "vmid", vmid, "node", node, "path", path, "bytes", len(content))
 	return nil
+}
+
+// Mirror the dedicated listener's file allowlist before staging. Use tokens
+// to reject duplicates and avoid logging any portion of a malformed payload.
+func runnerEnvelope(encoded string) bool {
+	if len(encoded)+len("JIT_CONFIG=''\n") > agentFileWriteMaxBytes {
+		return false
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[name] || (name != ".runner" && name != ".credentials" && name != ".credentials_rsaparams") {
+			return false
+		}
+		seen[name] = true
+		var data string
+		if d.Decode(&data) != nil || data == "" || strings.ContainsAny(data, "\r\n") {
+			return false
+		}
+		if _, err := base64.StdEncoding.Strict().DecodeString(data); err != nil {
+			return false
+		}
+	}
+	tok, err := d.Token()
+	return err == nil && tok == json.Delim('}') && seen[".runner"] && seen[".credentials"] && json.Valid(raw)
 }

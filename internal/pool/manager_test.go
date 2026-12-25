@@ -3953,3 +3953,14 @@ func TestFreshBootBlocksInheritedWorker(t *testing.T) {
 		require.Empty(t, fp.destroys)
 	}
 }
+
+func TestFreshBootRejectsUntrackedSlots(t *testing.T) {
+	fp := &fakeProv{occupied: map[int]bool{12345: true}}
+	st := newTestStore(t)
+	mgr := newTestManager(t, st, fp, Config{RequireFreshBoot: true, MaxAllocatedWorkers: 1})
+	require.ErrorContains(t, mgr.Adopt(t.Context()), "external reconciliation")
+	require.ErrorContains(t, mgr.DestroyOrphan(t.Context(), &provisioner.VM{VMID: 12345}), "external reconciliation")
+	require.Empty(t, fp.destroys)
+	_, err := st.Get(12345)
+	require.ErrorIs(t, err, store.ErrNotFound)
+}

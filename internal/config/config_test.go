@@ -2665,3 +2665,15 @@ func TestRunnerGenerationPolicy(t *testing.T) {
 		require.Error(t, err, from)
 	}
 }
+
+func TestLinuxPilotExample(t *testing.T) {
+	data, err := os.ReadFile("../../docs/linux-pilot.example.yaml")
+	require.NoError(t, err)
+	t.Setenv("SCALESET_PROXMOX_AUTH_TOKEN_SECRET", "fixture")
+	cfg, err := config.Parse([]byte(strings.Replace(string(data), "/etc/scaleset/github-app.pem", keyPath(t), 1)))
+	require.NoError(t, err)
+	require.NotEmpty(t, cfg.Proxmox.RunnerGeneration)
+	require.True(t, cfg.Proxmox.Clone.LinkedOrDefault())
+	require.Equal(t, 1, cfg.Scalesets[0].MaxAllocatedWorkers)
+	require.Equal(t, 8192, cfg.Scalesets[0].Profiles[0].MemoryMB)
+}

@@ -684,7 +684,7 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 		if err := p.bindSeed(ctx, worker); err != nil {
 			return nil, err
 		}
-		if err := p.startInternal(ctx, newVM); err != nil {
+		if err := p.startInternal(ctx, newVM, worker.startedAt); err != nil {
 			return nil, err
 		}
 	}
@@ -900,7 +900,7 @@ func (p *pmox) Start(ctx context.Context, vm *VM) error {
 	if err := p.bindSeed(ctx, vm); err != nil {
 		return err
 	}
-	return p.startInternal(ctx, pVM)
+	return p.startInternal(ctx, pVM, vm.startedAt)
 }
 
 // ensureFirewall verifies that a VM carries the configured sandbox —
@@ -971,7 +971,12 @@ func (p *pmox) ensureFirewall(ctx context.Context, pVM *proxmox.VirtualMachine) 
 	return nil
 }
 
-func (p *pmox) startInternal(ctx context.Context, pVM *proxmox.VirtualMachine) error {
+func (p *pmox) startInternal(ctx context.Context, pVM *proxmox.VirtualMachine, startedAt time.Time) error {
+	if p.cfg.RunnerGeneration != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, startedAt.Add(DefaultStartupBudget))
+		defer cancel()
+	}
 	task, err := pVM.Start(ctx)
 	if err != nil {
 		// If the VM is already running, Proxmox returns an error. Treat as
@@ -1205,8 +1210,15 @@ func (p *pmox) ListOwnedVMs(ctx context.Context) ([]*VM, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
+	strict := p.cfg.RunnerGeneration != ""
+	if strict && len(statuses) == 0 {
+		return nil, errors.New("empty node inventory")
+	}
 	var out []*VM
 	for _, ns := range statuses {
+		if ns == nil || ns.Node == "" {
+			return nil, errors.New("incomplete node inventory")
+		}
 		// Per-node timeout so one hung Proxmox node cannot pin the
 		// reconciler's orphan-sweep tick for the full HTTP client
 		// timeout. On timeout we log + skip the node; partial results
@@ -1215,16 +1227,28 @@ func (p *pmox) ListOwnedVMs(ctx context.Context) ([]*VM, error) {
 		node, err := p.cli.Node(nodeCtx, ns.Node)
 		if err != nil {
 			cancel()
+			if strict {
+				return nil, fmt.Errorf("cannot inspect node %s: %w", ns.Node, err)
+			}
 			p.log.Warn("list-owned: get node failed; skipping", "node", ns.Node, "err", err)
 			continue
 		}
 		vms, err := node.VirtualMachines(nodeCtx)
 		cancel()
 		if err != nil {
+			if strict {
+				return nil, fmt.Errorf("cannot enumerate guests on %s: %w", ns.Node, err)
+			}
 			p.log.Warn("list-owned: list vms failed; skipping", "node", ns.Node, "err", err)
 			continue
 		}
+		if strict && vms == nil {
+			return nil, errors.New("missing guest inventory")
+		}
 		for _, v := range vms {
+			if v == nil {
+				return nil, errors.New("incomplete guest inventory")
+			}
 			if vm, keep := p.classifyVM(v, ns.Node); keep {
 				out = append(out, vm)
 			}
