@@ -2655,3 +2655,13 @@ func TestParse_FirewallDisabledWithoutGroupIsFine(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, cfg.Proxmox.Firewall.Enabled)
 }
+
+func TestRunnerGenerationPolicy(t *testing.T) {
+	valid := strings.NewReplacer("max_concurrent_runners: 10", "max_concurrent_runners: 1\n  max_allocated_workers: 1", "hot_size: 2", "hot_size: 0", "warm_size: 3", "warm_size: 0", "network:  { bridge: vmbr0 }", "network: { bridge: vmbr0, vlan_tag: 123 }\n  firewall: { enabled: true, security_group: runner }\n  runner_snippet_dir: /srv/runner\n  runner_generation: "+strings.Repeat("b", 40)+"-123-1").Replace(validPATYAML)
+	_, err := config.Parse([]byte(valid))
+	require.NoError(t, err)
+	for from, to := range map[string]string{"hot_size: 0": "hot_size: 1", "warm_size: 0": "warm_size: 1", "max_allocated_workers: 1": "max_allocated_workers: 0", "max_concurrent_runners: 1": "max_concurrent_runners: 2", "-123-1": "-bad", "/srv/runner": "relative", "vlan_tag: 123": "vlan_tag: 0", "enabled: true": "enabled: false", "pool:": "pool:\n  recycle_mode: snapshot_rollback"} {
+		_, err := config.Parse([]byte(strings.Replace(valid, from, to, 1)))
+		require.Error(t, err, from)
+	}
+}

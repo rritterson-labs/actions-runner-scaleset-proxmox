@@ -73,13 +73,14 @@ var AllStates = []State{
 // scope by these dimensions, so empty values are filtered out of
 // per-bucket sums.
 type VM struct {
-	VMID          int
-	Node          string
-	Name          string
-	Profile       string
-	Org           string
-	Repo          string
-	PriorityClass string
+	InstanceID, BootID string
+	VMID               int
+	Node               string
+	Name               string
+	Profile            string
+	Org                string
+	Repo               string
+	PriorityClass      string
 	// Template records which template VMID this clone used —
 	// "stable" or "canary" — for canary failure-rate
 	// attribution (issue #5). Empty on rows that pre-date the

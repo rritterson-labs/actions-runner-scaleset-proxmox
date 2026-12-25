@@ -142,6 +142,9 @@ scaleset:
 #         max_concurrent_runners: 4
 
 proxmox:
+  # Single-use Linux pilot only. See docs/linux-readiness.md for prerequisites.
+  # runner_generation: "<manifest generation>"
+  # runner_snippet_dir: /srv/runner-snippets
   endpoint: https://pve.example.com:8006/api2/json
   insecure_skip_verify: false
   auth:

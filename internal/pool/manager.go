@@ -98,6 +98,7 @@ type ProfileSettings struct {
 
 // Config bundles everything the manager needs at construction time.
 type Config struct {
+	RequireFreshBoot     bool
 	HotSize              int
 	WarmSize             int
 	MaxConcurrentRunners int
@@ -753,7 +754,7 @@ func (m *manager) Acquire(ctx context.Context, jobID int64, maxBusy int) (*VM, e
 		attribute.String("vm.node", row.Node),
 	)
 	m.SignalRefill()
-	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: row.Profile, AssignedAt: row.StateSince}, nil
+	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: row.Profile, AssignedAt: row.StateSince, InstanceID: row.InstanceID, BootID: row.BootID}, nil
 }
 
 // AcquireForProfile is the profile-aware variant of Acquire. An
@@ -799,7 +800,7 @@ func (m *manager) AcquireForProfile(ctx context.Context, jobID int64, profile st
 		attribute.String("vm.node", row.Node),
 	)
 	m.signalProfileRefill(resolved)
-	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: resolved, AssignedAt: row.StateSince}, nil
+	return &VM{VMID: row.VMID, Node: row.Node, Name: row.Name, Profile: resolved, AssignedAt: row.StateSince, InstanceID: row.InstanceID, BootID: row.BootID}, nil
 }
 
 func (a *VM) unbound(v *store.VM) bool {
@@ -1208,6 +1209,11 @@ func (m *manager) Adopt(ctx context.Context) error {
 
 	if len(pmoxVMs) == 0 {
 		return nil
+	}
+	// No durable lease history. Do not reuse, deregister or delete a
+	// potentially active inherited worker. Block the listener until reconciled.
+	if m.cfg.RequireFreshBoot {
+		return fmt.Errorf("adopt: %d inherited workers require external reconciliation", len(pmoxVMs))
 	}
 	powers := make([]string, len(pmoxVMs))
 	for i, pv := range pmoxVMs {
@@ -2543,10 +2549,9 @@ func (m *manager) runBootInline(ctx context.Context, pv *provisioner.VM, row *st
 	if m.metrics != nil {
 		m.metrics.BootDuration.WithLabelValues(m.cfg.ScaleSetName, row.Profile, row.Node).Observe(time.Since(bootStart).Seconds())
 	}
-	if _, err := m.store.Update(row.VMID, func(v *store.VM) {
-		v.State = store.StateHot
-		v.StateSince = time.Now()
-	}); err != nil {
+	if _, err := m.store.UpdateStateInIf(row.VMID, []store.State{store.StateBooting}, store.StateHot,
+		func(v *store.VM) bool { return v.CreatedAt.Equal(row.CreatedAt) },
+		func(v *store.VM) { v.InstanceID = pv.InstanceID; v.BootID = pv.BootID }); err != nil {
 		m.log.Warn("boot: set hot state failed", "vmid", row.VMID, "err", err)
 	}
 	m.SignalRefill()

@@ -78,8 +78,9 @@ type Options struct {
 	// generated config entirely. Only valid alongside Capacity: without
 	// capacity admission the static cap is the only bound on the fleet
 	// and config validation requires it.
-	OmitMaxConcurrentRunners bool
-	MaxAllocatedWorkers      int
+	OmitMaxConcurrentRunners           bool
+	MaxAllocatedWorkers                int
+	RunnerGeneration, RunnerSnippetDir string
 
 	// Org is the GitHub org slug the orchestrator registers under.
 	// Defaults to "octocat". The fake accepts any value.
@@ -300,6 +301,8 @@ func Start(t testing.TB, opts Options) *Harness {
 		WarmSize:             opts.WarmSize,
 		MaxConcurrentRunners: opts.MaxConcurrentRunners,
 		MaxAllocatedWorkers:  opts.MaxAllocatedWorkers,
+		RunnerGeneration:     opts.RunnerGeneration,
+		RunnerSnippetDir:     opts.RunnerSnippetDir,
 		RecycleMode:          opts.RecycleMode,
 		FirewallEnabled:      opts.FirewallEnabled,
 		ObsAddr:              obsAddr,
@@ -532,8 +535,9 @@ type configValues struct {
 
 	// OmitMaxConcurrentRunners drops the scaleset's static cap from the
 	// rendered config — the "let memory be the only cap" shape.
-	OmitMaxConcurrentRunners bool
-	MaxAllocatedWorkers      int
+	OmitMaxConcurrentRunners           bool
+	MaxAllocatedWorkers                int
+	RunnerGeneration, RunnerSnippetDir string
 
 	// Cluster mode plumbing. When ClusterMode is "raft" the template
 	// emits the cluster.raft block; otherwise it's omitted
@@ -616,13 +620,15 @@ proxmox:
   auth:
     token_id: scaleset@pve!automation
   template_vmid: 9000
+  runner_snippet_dir: "{{.RunnerSnippetDir}}"
+  runner_generation: "{{.RunnerGeneration}}"
   vmid_range: { min: 10000, max: 10999 }
   storage:
     disk: local-lvm
     snippets: local
   network:
     bridge: vmbr0
-    vlan_tag: 0
+    vlan_tag: {{if .RunnerGeneration}}123{{else}}0{{end}}
   clone:
     linked: true
 {{- if .FirewallEnabled }}

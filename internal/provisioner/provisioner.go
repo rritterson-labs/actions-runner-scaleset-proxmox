@@ -78,10 +78,13 @@ var (
 // treats as the default profile). Other call sites that construct VM
 // without a profile context can leave it empty.
 type VM struct {
-	VMID    int
-	Node    string
-	Name    string
-	Profile string
+	InstanceID, BootID string
+	startedAt          time.Time
+	AssignmentValid    func(context.Context) bool
+	VMID               int
+	Node               string
+	Name               string
+	Profile            string
 }
 
 // CloneOptions are passed to [Provisioner.Clone]. NewVMID is allocated by
@@ -164,6 +167,7 @@ type Provisioner interface {
 	Stop(ctx context.Context, vm *VM) error
 	Destroy(ctx context.Context, vm *VM) error
 	WaitReady(ctx context.Context, vm *VM, timeout time.Duration) error
+	RecheckReady(ctx context.Context, vm *VM) error
 	InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) error
 	ReadJITConfig(ctx context.Context, vm *VM) ([]byte, error)
 	ListOwnedVMs(ctx context.Context) ([]*VM, error)
@@ -359,6 +363,9 @@ func (tr guestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusInternalServerError {
+			return nil, errGuestUnavailable
+		}
 		return nil, fmt.Errorf("guest handoff returned HTTP %d", resp.StatusCode)
 	}
 	// go-proxmox unwraps data and discards sibling errors. Check the
@@ -636,8 +643,14 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 		configOpts = append(configOpts,
 			nicFirewallPatches(newVM.VirtualMachineConfig, len(opts.NICs))...)
 	}
-	if _, err := newVM.Config(ctx, configOpts...); err != nil {
+	configTask, err := newVM.Config(ctx, configOpts...)
+	if err != nil {
 		return nil, fmt.Errorf("set owner tags / overrides: %w", err)
+	}
+	if p.cfg.RunnerGeneration != "" {
+		if err := awaitTask(ctx, configTask, 120); err != nil {
+			return nil, fmt.Errorf("wait for clone configuration: %w", err)
+		}
 	}
 
 	// Disk resize is a distinct API endpoint (not Config). Apply after
@@ -666,13 +679,17 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 		}
 	}
 
+	worker := &VM{VMID: newID, Node: resultNode, Name: opts.Name}
 	if opts.PoweredOn {
+		if err := p.bindSeed(ctx, worker); err != nil {
+			return nil, err
+		}
 		if err := p.startInternal(ctx, newVM); err != nil {
 			return nil, err
 		}
 	}
 
-	return &VM{VMID: newID, Node: resultNode, Name: opts.Name}, nil
+	return worker, nil
 }
 
 // applyFirewall attaches the configured datacenter security group to a
@@ -880,6 +897,9 @@ func (p *pmox) Start(ctx context.Context, vm *VM) error {
 			return fmt.Errorf("ensure firewall before start: %w", err)
 		}
 	}
+	if err := p.bindSeed(ctx, vm); err != nil {
+		return err
+	}
 	return p.startInternal(ctx, pVM)
 }
 
@@ -956,7 +976,7 @@ func (p *pmox) startInternal(ctx context.Context, pVM *proxmox.VirtualMachine) e
 	if err != nil {
 		// If the VM is already running, Proxmox returns an error. Treat as
 		// success since the desired post-condition is met.
-		if isAlreadyRunning(err) {
+		if p.cfg.RunnerGeneration == "" && isAlreadyRunning(err) {
 			return nil
 		}
 		return fmt.Errorf("start vm: %w", err)
@@ -1128,6 +1148,9 @@ func (p *pmox) PowerState(ctx context.Context, vm *VM) (string, error) {
 // so callers can errors.Is against ErrVMNotFound / ErrGuestAgentNotReady
 // regardless of which library internal raised the underlying failure.
 func (p *pmox) WaitReady(ctx context.Context, vm *VM, timeout time.Duration) error {
+	if p.cfg.RunnerGeneration != "" {
+		return p.awaitAdmission(ctx, vm, timeout)
+	}
 	pVM, err := p.getVM(ctx, vm)
 	if err != nil {
 		return classifyProxmoxError(err)

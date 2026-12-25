@@ -3938,3 +3938,18 @@ func TestAdopt_UnknownPowerLeavesWholePoolUnavailable(t *testing.T) {
 		})
 	}
 }
+
+func (*fakeProv) RecheckReady(context.Context, *provisioner.VM) error    { return nil }
+func (*panickyProv) RecheckReady(context.Context, *provisioner.VM) error { return nil }
+
+func TestFreshBootBlocksInheritedWorker(t *testing.T) {
+	for _, power := range []string{"running", "stopped"} {
+		fp := &fakeProv{listOwnedRet: []*provisioner.VM{{VMID: 12345, Node: "pve1", Name: "gh-runner-test-12345"}}, powerStateBy: map[int]string{12345: power}}
+		st := newTestStore(t)
+		mgr := newTestManager(t, st, fp, Config{RequireFreshBoot: true})
+		require.ErrorContains(t, mgr.Adopt(t.Context()), "external reconciliation")
+		_, err := st.Get(12345)
+		require.ErrorIs(t, err, store.ErrNotFound)
+		require.Empty(t, fp.destroys)
+	}
+}

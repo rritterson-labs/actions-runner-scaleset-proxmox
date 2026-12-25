@@ -137,10 +137,14 @@ func (p *pmox) InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) er
 	}
 	// A read-only probe preserves the transient boot retry without
 	// sending any credentials. Recheck ownership after the probe.
-	if _, err := current.AgentOsInfo(ctx); err != nil {
-		return wrapGuestAgent(err)
-	}
-	if _, err := p.getOwnedVM(ctx, vm); err != nil {
+	if p.cfg.RunnerGeneration == "" {
+		if _, err := current.AgentOsInfo(ctx); err != nil {
+			return wrapGuestAgent(err)
+		}
+		if _, err := p.getOwnedVM(ctx, vm); err != nil {
+			return err
+		}
+	} else if err := p.RecheckReady(ctx, vm); err != nil {
 		return err
 	}
 	// Only preflight is safe to retry. Once staging starts, an agent
@@ -195,6 +199,10 @@ func (p *pmox) injectJITConfigInner(ctx context.Context, vm *VM, jitConfig strin
 // honours ctx so SIGTERM (and the manager's drain cancel) propagates
 // straight in instead of waiting up to 30s for the next poll tick.
 func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command []string) error {
+	return p.execGuest(ctx, node, vmid, command, nil)
+}
+
+func (p *pmox) execGuest(ctx context.Context, node string, vmid int, command []string, stdout *string) error {
 	startResp := struct {
 		Data struct {
 			PID int `json:"pid"`
@@ -215,10 +223,13 @@ func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command
 	defer cancel()
 	for {
 		var statusResp struct {
-			Exited   any    `json:"exited"`
-			Exitcode *int   `json:"exitcode"`
-			Signal   *int   `json:"signal"`
-			ErrData  string `json:"err-data"`
+			Exited       any    `json:"exited"`
+			Exitcode     *int   `json:"exitcode"`
+			Signal       *int   `json:"signal"`
+			ErrData      string `json:"err-data"`
+			OutData      string `json:"out-data"`
+			OutTruncated any    `json:"out-truncated"`
+			ErrTruncated any    `json:"err-truncated"`
 		}
 		if err := p.cli.GetWithParams(pollCtx, statusPath, map[string]int{"pid": startResp.Data.PID}, &statusResp); err != nil {
 			if ctxErr := pollCtx.Err(); ctxErr != nil {
@@ -240,6 +251,13 @@ func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command
 		if exited {
 			if statusResp.Signal != nil || statusResp.Exitcode == nil {
 				return fmt.Errorf("agent exec: missing normal exit status")
+			}
+			if stdout != nil {
+				if *statusResp.Exitcode != 0 || statusResp.ErrData != "" || !completeOutput(statusResp.OutTruncated) || !completeOutput(statusResp.ErrTruncated) {
+					return fmt.Errorf("invalid guest readiness command result")
+				}
+				*stdout = statusResp.OutData
+				return nil
 			}
 			if *statusResp.Exitcode != 0 {
 				return fmt.Errorf("agent exec %v failed: exit=%d stderr=%q", command, *statusResp.Exitcode, statusResp.ErrData)
