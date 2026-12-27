@@ -243,3 +243,26 @@ func TestAgentExecWait_ConcurrentCallsDoNotInterfere(t *testing.T) {
 // sites; required because t.Context() doesn't reference
 // context.Context directly in this file.
 var _ = context.Background
+
+func TestJITReadOnlyPreflight(t *testing.T) {
+	t.Parallel()
+	var mutations atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			mutations.Add(1)
+		}
+		if strings.HasSuffix(r.URL.Path, "/agent/get-osinfo") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"errors":{"agent":"QEMU guest agent is not running"}}`)
+			return
+		}
+		if !serveWorkerLookup(w, r) {
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	p := newTestProvisioner(t, srv, "pve1")
+	err := p.InjectJITConfig(t.Context(), &VM{VMID: 10042, Node: "pve1"}, "eyJydW5uZXJfaWQiOjQyfQ==")
+	require.ErrorIs(t, err, ErrGuestAgentNotReady)
+	require.Zero(t, mutations.Load())
+}

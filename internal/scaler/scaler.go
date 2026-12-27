@@ -633,14 +633,9 @@ var defaultInjectRetry = injectRetryConfig{
 	MaxElapsed:          60 * time.Second,
 }
 
-// injectWithRetry calls InjectJITConfig with a longer retry budget than
-// the underlying HTTP transport for the specific "VM is not running"
-// transient error. This error is misleading — Proxmox returns it when
-// the qemu-guest-agent socket is briefly unresponsive (e.g., when
-// in-VM firstboot scripts churn systemd). The VM is usually fine
-// within 10-30s; we retry the inject so an unlucky timing window
-// doesn't burn a VM.
-//
+// injectWithRetry allows transient failures of the read-only guest
+// probe during first boot. The provisioner must never return the
+// retry sentinel after starting a credential write.
 // Retry policy comes from s.injectRetry when non-zero, otherwise
 // defaultInjectRetry.
 func (s *Scaler) injectWithRetry(ctx context.Context, vm *provisioner.VM, jit string) error {

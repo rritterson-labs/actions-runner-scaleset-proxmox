@@ -9,10 +9,13 @@
 package provisioner
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -335,6 +338,46 @@ func newTracker(ttl time.Duration) *ttlcache.Cache[int, time.Time] {
 	)
 }
 
+// guestTransport bypasses retries and redirects during guest delivery.
+// A dropped response may follow a successful write or rename. Require
+// successful HTTP status even if the response body looks valid.
+type guestTransport struct {
+	http.RoundTripper
+	once http.RoundTripper
+}
+
+func (tr guestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	path := req.URL.Path
+	mutation := req.Method == http.MethodPost && (strings.HasSuffix(path, "/agent/file-write") || strings.HasSuffix(path, "/agent/exec"))
+	poll := req.Method == http.MethodGet && strings.HasSuffix(path, "/agent/exec-status")
+	if !mutation && !poll {
+		return tr.RoundTripper.RoundTrip(req)
+	}
+	resp, err := tr.once.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("guest handoff returned HTTP %d", resp.StatusCode)
+	}
+	// go-proxmox unwraps data and discards sibling errors. Check the
+	// envelope first, including for a successful null file-write reply.
+	const maxAck = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAck+1))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read guest acknowledgment: %w", err)
+	}
+	var envelope map[string]json.RawMessage
+	if len(body) > maxAck || json.Unmarshal(body, &envelope) != nil ||
+		envelope["data"] == nil || envelope["errors"] != nil || envelope["error"] != nil {
+		return nil, fmt.Errorf("invalid guest acknowledgment")
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return resp, nil
+}
+
 // newProxmoxClient builds the underlying HTTP+API-token client.
 //
 // The HTTP transport is wrapped by hashicorp/go-retryablehttp so transient
@@ -384,6 +427,7 @@ func newProxmoxClient(cfg config.ProxmoxConfig) *proxmox.Client {
 	}
 
 	hc := retry.StandardClient()
+	hc.Transport = guestTransport{RoundTripper: hc.Transport, once: tr}
 	return proxmox.NewClient(cfg.Endpoint,
 		proxmox.WithHTTPClient(hc),
 		proxmox.WithAPIToken(cfg.Auth.TokenID, cfg.Auth.TokenSecret),
