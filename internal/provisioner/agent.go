@@ -119,6 +119,9 @@ func (p *pmox) InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) er
 	if jitConfig == "" {
 		return fmt.Errorf("inject jit: empty config for vm %d", vm.VMID)
 	}
+	if p.cfg.RunnerGeneration != "" && !runnerEnvelope(jitConfig) {
+		return fmt.Errorf("invalid single-use runner envelope")
+	}
 	if !jitConfigPattern.MatchString(jitConfig) {
 		return fmt.Errorf("inject jit: config for vm %d does not match expected base64 form (chars outside [A-Za-z0-9+/=_-])", vm.VMID)
 	}
@@ -137,10 +140,14 @@ func (p *pmox) InjectJITConfig(ctx context.Context, vm *VM, jitConfig string) er
 	}
 	// A read-only probe preserves the transient boot retry without
 	// sending any credentials. Recheck ownership after the probe.
-	if _, err := current.AgentOsInfo(ctx); err != nil {
-		return wrapGuestAgent(err)
-	}
-	if _, err := p.getOwnedVM(ctx, vm); err != nil {
+	if p.cfg.RunnerGeneration == "" {
+		if _, err := current.AgentOsInfo(ctx); err != nil {
+			return wrapGuestAgent(err)
+		}
+		if _, err := p.getOwnedVM(ctx, vm); err != nil {
+			return err
+		}
+	} else if err := p.RecheckReady(ctx, vm); err != nil {
 		return err
 	}
 	// Only preflight is safe to retry. Once staging starts, an agent
@@ -195,6 +202,10 @@ func (p *pmox) injectJITConfigInner(ctx context.Context, vm *VM, jitConfig strin
 // honours ctx so SIGTERM (and the manager's drain cancel) propagates
 // straight in instead of waiting up to 30s for the next poll tick.
 func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command []string) error {
+	return p.execGuest(ctx, node, vmid, command, nil)
+}
+
+func (p *pmox) execGuest(ctx context.Context, node string, vmid int, command []string, stdout *string) error {
 	startResp := struct {
 		Data struct {
 			PID int `json:"pid"`
@@ -215,10 +226,13 @@ func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command
 	defer cancel()
 	for {
 		var statusResp struct {
-			Exited   any    `json:"exited"`
-			Exitcode *int   `json:"exitcode"`
-			Signal   *int   `json:"signal"`
-			ErrData  string `json:"err-data"`
+			Exited       any    `json:"exited"`
+			Exitcode     *int   `json:"exitcode"`
+			Signal       *int   `json:"signal"`
+			ErrData      string `json:"err-data"`
+			OutData      string `json:"out-data"`
+			OutTruncated any    `json:"out-truncated"`
+			ErrTruncated any    `json:"err-truncated"`
 		}
 		if err := p.cli.GetWithParams(pollCtx, statusPath, map[string]int{"pid": startResp.Data.PID}, &statusResp); err != nil {
 			if ctxErr := pollCtx.Err(); ctxErr != nil {
@@ -240,6 +254,13 @@ func (p *pmox) agentExecWait(ctx context.Context, node string, vmid int, command
 		if exited {
 			if statusResp.Signal != nil || statusResp.Exitcode == nil {
 				return fmt.Errorf("agent exec: missing normal exit status")
+			}
+			if stdout != nil {
+				if *statusResp.Exitcode != 0 || statusResp.ErrData != "" || !completeOutput(statusResp.OutTruncated) || !completeOutput(statusResp.ErrTruncated) {
+					return fmt.Errorf("invalid guest readiness command result")
+				}
+				*stdout = statusResp.OutData
+				return nil
 			}
 			if *statusResp.Exitcode != 0 {
 				return fmt.Errorf("agent exec %v failed: exit=%d stderr=%q", command, *statusResp.Exitcode, statusResp.ErrData)
@@ -346,4 +367,38 @@ func (p *pmox) agentFileWrite(ctx context.Context, node string, vmid int, path s
 	}
 	p.log.Debug("agent file-write ok", "vmid", vmid, "node", node, "path", path, "bytes", len(content))
 	return nil
+}
+
+// Mirror the dedicated listener's file allowlist before staging. Use tokens
+// to reject duplicates and avoid logging any portion of a malformed payload.
+func runnerEnvelope(encoded string) bool {
+	if len(encoded)+len("JIT_CONFIG=''\n") > agentFileWriteMaxBytes {
+		return false
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[name] || (name != ".runner" && name != ".credentials" && name != ".credentials_rsaparams") {
+			return false
+		}
+		seen[name] = true
+		var data string
+		if d.Decode(&data) != nil || data == "" || strings.ContainsAny(data, "\r\n") {
+			return false
+		}
+		if _, err := base64.StdEncoding.Strict().DecodeString(data); err != nil {
+			return false
+		}
+	}
+	tok, err := d.Token()
+	return err == nil && tok == json.Delim('}') && seen[".runner"] && seen[".credentials"] && json.Valid(raw)
 }

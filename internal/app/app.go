@@ -736,6 +736,7 @@ func runOneScaleset(leaderCtx context.Context, deps runOneScalesetDeps, entry co
 	}
 
 	mgr, err := pool.NewManager(pool.Config{
+		RequireFreshBoot:     cfg.Proxmox.RunnerGeneration != "",
 		HotSize:              cfg.Pool.HotSize,
 		WarmSize:             cfg.Pool.WarmSize,
 		MaxConcurrentRunners: effectiveMaxConcurrent(entry.MaxConcurrentRunners),

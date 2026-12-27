@@ -526,6 +526,9 @@ func TestListOwnedVMs_OneHungNodeDoesNotBlock(t *testing.T) {
 	require.Empty(t, vms, "fast node has no owned VMs")
 	require.Less(t, elapsed, 2*time.Second,
 		"ListOwnedVMs took %s; one hung node should be bounded by listOwnedVMsTimeoutPerNode", elapsed)
+	p.cfg.RunnerGeneration = "pinned"
+	_, err = p.ListOwnedVMs(t.Context())
+	require.Error(t, err, "pilot must reject a partial inventory")
 }
 
 func TestClone_LinkedRejectsCrossNode(t *testing.T) {

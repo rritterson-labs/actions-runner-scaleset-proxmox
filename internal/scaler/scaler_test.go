@@ -1489,3 +1489,19 @@ func TestRejectNoncanonicalRunnerNames(t *testing.T) {
 		require.False(t, ok, suffix)
 	}
 }
+
+func (stubProvForScaler) RecheckReady(context.Context, *provisioner.VM) error { return nil }
+
+func TestWithdrawnAssignment(t *testing.T) {
+	vm := &pool.VM{VMID: 42, Name: "worker", Node: "node", AssignedAt: time.Now()}
+	row := pool.RowSnapshot{VMID: 42, Name: "worker", Node: "node", State: "assigned", StateSince: vm.AssignedAt}
+	require.True(t, matchesAssignment(row, vm, 0))
+	row.RunnerID = 1
+	require.True(t, matchesAssignment(row, vm, 1))
+	require.False(t, matchesAssignment(row, vm, 0))
+	row.State = "draining"
+	require.False(t, matchesAssignment(row, vm, 1))
+	row.State = "assigned"
+	row.StateSince = row.StateSince.Add(time.Second)
+	require.False(t, matchesAssignment(row, vm, 1))
+}

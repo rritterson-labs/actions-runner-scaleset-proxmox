@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -423,6 +424,9 @@ func (e ScaleSetEntry) asScaleSetConfig() ScaleSetConfig {
 
 // ProxmoxConfig configures the Proxmox VE connection and VM template/network.
 type ProxmoxConfig struct {
+	// Pin both fields to enable the single-use Linux image protocol.
+	RunnerSnippetDir   string         `yaml:"runner_snippet_dir,omitempty"`
+	RunnerGeneration   string         `yaml:"runner_generation,omitempty"`
 	Endpoint           string         `yaml:"endpoint" validate:"required,url"`
 	InsecureSkipVerify bool           `yaml:"insecure_skip_verify"`
 	Auth               ProxmoxAuth    `yaml:"auth" validate:"required"`
@@ -1773,6 +1777,9 @@ func (c *Config) Validate() error {
 	if err := c.validateStruct(); err != nil {
 		return err
 	}
+	if err := c.validateRunnerGeneration(); err != nil {
+		return err
+	}
 	if err := c.validateSizing(); err != nil {
 		return err
 	}
@@ -1811,6 +1818,28 @@ func (c *Config) validateStruct() error {
 	v := validator.New(validator.WithRequiredStructEnabled())
 	if err := v.Struct(c); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (c *Config) validateRunnerGeneration() error {
+	gen := c.Proxmox.RunnerGeneration
+	if gen == "" && c.Proxmox.RunnerSnippetDir == "" {
+		return nil
+	}
+	if !regexp.MustCompile(`^[a-f0-9]{40}-[1-9][0-9]{0,19}-[1-9][0-9]{0,19}$`).MatchString(gen) {
+		return fmt.Errorf("proxmox.runner_generation must match the runner manifest commit-run-attempt")
+	}
+	if !filepath.IsAbs(c.Proxmox.RunnerSnippetDir) || filepath.Clean(c.Proxmox.RunnerSnippetDir) == "/" || !regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]*$`).MatchString(c.Proxmox.Storage.Snippets) || c.Proxmox.Network.VLANTag < 1 || !c.Proxmox.Firewall.Enabled {
+		return fmt.Errorf("runner_generation requires a dedicated absolute runner_snippet_dir, snippets storage, access VLAN and firewall")
+	}
+	if c.Cluster.Mode != "standalone" || len(c.Scalesets) != 1 || len(c.Scalesets[0].Profiles) != 1 || c.Pool.RecycleMode != RecycleModeDestroy {
+		return fmt.Errorf("runner_generation requires standalone mode, one scale set, one profile and destroy mode")
+	}
+	s := c.Scalesets[0]
+	p := s.Profiles[0]
+	if p.Network != nil || s.MaxConcurrentRunners != 1 || s.MaxAllocatedWorkers != 1 || p.HotSizeOrDefault(c.Pool.HotSize) != 0 || p.WarmSizeOrDefault(c.Pool.WarmSize) != 0 || len(p.Schedules)+len(c.Pool.Schedules) != 0 || p.CanaryTemplateVMID != 0 {
+		return fmt.Errorf("runner_generation requires both worker limits at one, zero standbys, template NIC, no schedules or canary")
 	}
 	return nil
 }

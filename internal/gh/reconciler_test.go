@@ -1122,3 +1122,5 @@ func TestReconcile_ListingPredatesRunningWorker(t *testing.T) {
 	r.applyMatrix(t.Context(), mgr.rows, nil, true)
 	require.Empty(t, mgr.destroyCalls, "partial listings cannot prove a registration is missing")
 }
+
+func (*stubProv) RecheckReady(context.Context, *provisioner.VM) error { return nil }
