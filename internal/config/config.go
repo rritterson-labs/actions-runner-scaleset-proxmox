@@ -424,6 +424,8 @@ func (e ScaleSetEntry) asScaleSetConfig() ScaleSetConfig {
 
 // ProxmoxConfig configures the Proxmox VE connection and VM template/network.
 type ProxmoxConfig struct {
+	// RunnerIsolation selects externally enforced isolation for the Linux pilot only.
+	RunnerIsolation string `yaml:"runner_isolation,omitempty"`
 	// Pin both fields to enable the single-use Linux image protocol.
 	RunnerSnippetDir   string         `yaml:"runner_snippet_dir,omitempty"`
 	RunnerGeneration   string         `yaml:"runner_generation,omitempty"`
@@ -1824,14 +1826,27 @@ func (c *Config) validateStruct() error {
 
 func (c *Config) validateRunnerGeneration() error {
 	gen := c.Proxmox.RunnerGeneration
-	if gen == "" && c.Proxmox.RunnerSnippetDir == "" {
+	if gen == "" && c.Proxmox.RunnerSnippetDir == "" && c.Proxmox.RunnerIsolation == "" {
 		return nil
 	}
 	if !regexp.MustCompile(`^[a-f0-9]{40}-[1-9][0-9]{0,19}-[1-9][0-9]{0,19}$`).MatchString(gen) {
 		return fmt.Errorf("proxmox.runner_generation must match the runner manifest commit-run-attempt")
 	}
-	if !filepath.IsAbs(c.Proxmox.RunnerSnippetDir) || filepath.Clean(c.Proxmox.RunnerSnippetDir) == "/" || !regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]*$`).MatchString(c.Proxmox.Storage.Snippets) || c.Proxmox.Network.VLANTag < 1 || !c.Proxmox.Firewall.Enabled {
-		return fmt.Errorf("runner_generation requires a dedicated absolute runner_snippet_dir, snippets storage, access VLAN and firewall")
+	if !filepath.IsAbs(c.Proxmox.RunnerSnippetDir) || filepath.Clean(c.Proxmox.RunnerSnippetDir) == "/" || !regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]*$`).MatchString(c.Proxmox.Storage.Snippets) || c.Proxmox.Network.VLANTag < 1 {
+		return fmt.Errorf("runner_generation requires a dedicated absolute runner_snippet_dir, snippets storage and access VLAN")
+	}
+	switch c.Proxmox.RunnerIsolation {
+	case "":
+		if !c.Proxmox.Firewall.Enabled {
+			return errors.New("runner_generation requires the Proxmox firewall unless runner_isolation is explicitly external")
+		}
+	case "external":
+		fw := c.Proxmox.Firewall
+		if fw.Enabled || fw.SecurityGroup != "" || fw.DHCP != nil {
+			return errors.New("external runner_isolation conflicts with Proxmox firewall settings")
+		}
+	default:
+		return errors.New("unsupported proxmox.runner_isolation")
 	}
 	if c.Cluster.Mode != "standalone" || len(c.Scalesets) != 1 || len(c.Scalesets[0].Profiles) != 1 || c.Pool.RecycleMode != RecycleModeDestroy {
 		return fmt.Errorf("runner_generation requires standalone mode, one scale set, one profile and destroy mode")

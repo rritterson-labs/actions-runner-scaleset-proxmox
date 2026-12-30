@@ -21,10 +21,30 @@ var virtioMAC = regexp.MustCompile(`^virtio=([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})
 func (p *pmox) runnerMAC(c *proxmox.VirtualMachineConfig) (string, error) {
 	nic := strings.Split(c.Nets["net0"], ",")
 	mac := virtioMAC.FindStringSubmatch(nic[0])
-	if len(c.Nets) != 1 || mac == nil || !slices.Contains(nic, "bridge="+p.cfg.Network.Bridge) ||
-		!slices.Contains(nic, fmt.Sprintf("tag=%d", p.cfg.Network.VLANTag)) || !slices.Contains(nic, "firewall=1") ||
-		strings.Contains(c.Nets["net0"], "trunks=") {
-		return "", errors.New("expected one tagged VirtIO access NIC with firewall")
+	if len(c.Nets) != 1 || mac == nil {
+		return "", errors.New("expected a single VirtIO net0")
+	}
+	// Recheck the actual access port on each seed verification. Reject
+	// ambiguous duplicate fields even if one value matches the profile.
+	fields := make(map[string]string)
+	for _, option := range nic[1:] {
+		key, value, ok := strings.Cut(option, "=")
+		_, duplicate := fields[key]
+		if !ok || key == "" || strings.TrimSpace(key) != key || duplicate || key == "trunks" || key == "virtio" {
+			return "", errors.New("invalid runner access NIC options")
+		}
+		fields[key] = value
+	}
+	if fields["bridge"] != p.cfg.Network.Bridge || fields["tag"] != fmt.Sprint(p.cfg.Network.VLANTag) {
+		return "", errors.New("expected runner access bridge and VLAN")
+	}
+	flag, present := fields["firewall"]
+	if p.cfg.RunnerIsolation == "external" {
+		if present && flag != "0" && flag != "1" {
+			return "", errors.New("invalid runner NIC firewall flag")
+		}
+	} else if flag != "1" {
+		return "", errors.New("expected runner NIC firewall")
 	}
 	if c.CIType != "nocloud" || c.CIUpgrade == nil || bool(*c.CIUpgrade) || c.CIUser != "" || c.CIPassword != "" || c.SSHKeys != "" {
 		return "", errors.New("expected NoCloud without login settings or upgrades")

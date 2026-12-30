@@ -7,10 +7,22 @@ The [example configuration](linux-pilot.example.yaml) uses a dedicated repositor
 ## Prerequisites
 
 - Use one standalone process and one scale set with one profile. Set both max_concurrent_runners and max_allocated_workers to 1, hot_size and warm_size to 0 and recycle_mode to destroy. Omit schedules, canaries and profile network overrides. Keep the admin API disabled. Reserve an exclusive VMID range and name prefix. Keep templates outside it.
-- Prepare an unbooted, generation-approved template with q35, private EFI variables, VirtIO SCSI, QGA and a NoCloud drive. Set citype=nocloud and ciupgrade=0. Clear cicustom, ciuser, cipassword and sshkeys. Use a single inherited VirtIO net0 with an explicit access tag and bridge matching proxmox.network. Enable proxmox.firewall and provision its security group independently. Verify external isolation, DHCP, DNS and time before the pilot. No guest-reported identity proves isolation.
+- Prepare an unbooted, generation-approved template with q35, private EFI variables, VirtIO SCSI, QGA and a NoCloud drive. Set citype=nocloud and ciupgrade=0. Clear cicustom, ciuser, cipassword and sshkeys. Use a single inherited VirtIO net0 with an explicit access tag and bridge matching proxmox.network. By default enable proxmox.firewall and provision its security group independently. See the external isolation option below. Verify external isolation, DHCP, DNS and time before the pilot. No guest-reported identity proves isolation.
 - Set proxmox.runner_generation to the exact generation from the verified manifest. Bind it to the approved disk digest in the private inventory. Also set proxmox.runner_snippet_dir to an absolute path on the controller. Omitting both settings preserves upstream agent-only readiness for legacy images. Never omit them for this image.
 - Map that directory to the snippets directory of the Proxmox storage named in proxmox.storage.snippets. Dedicate it exclusively to this controller and VMID range. Limit write access to the controller, with read access for the hypervisor and no access from workers. Do not grant write access to other guests' snippets. Put the storage ID followed by one LF in .runner-storage. Check group access to 0640 files and atomic rename across the mount. With the packaged systemd unit add RequiresMountsFor under Unit and ReadWritePaths under Service for this directory. Treat this as privileged infrastructure access.
 - The clone request does not set a Proxmox resource pool. A VMID range is only an allocation policy. Verify the actual authorization boundary before proceeding, especially if a pool is required at creation. Confirm the API token can configure cloud-init on owned workers. Test actual ACLs, TLS trust, firewall enforcement, volume access and denial outside the pilot scope before admitting jobs. Retain independent cleanup access.
+
+## External isolation for the single-worker pilot
+
+Only use this when an independently managed network enforces the intended isolation. In the example, replace the entire proxmox.firewall block with this entry inside proxmox.
+
+```yaml
+  runner_isolation: external
+```
+
+This explicitly opts out of controller-managed firewall calls and security groups. The controller leaves an inherited NIC firewall flag alone. It still requires exactly one VirtIO net0 on the configured bridge and tagged access VLAN, without trunks. Merely disabling the firewall cannot select this mode. A configured group, enabled firewall or DHCP firewall setting conflicts with it. Omitting runner_isolation restores the requirement for a managed firewall on generation-checked runners.
+
+The controller cannot verify switch or gateway policy. Confirm allowed egress and denied internal routes with an inert clone, including IPv6, and account for same-VLAN traffic that can bypass a gateway. Keep the controller off the worker network. Reassess before increasing capacity. Generation checks, seed binding, one-worker limits, zero standbys and destroy-only recycling still apply.
 
 ## Lifecycle
 

@@ -125,3 +125,33 @@ func TestSeedReadbackAndStartBudget(t *testing.T) {
 	require.True(t, delayed.Load())
 	require.Less(t, time.Since(start), 2*time.Second)
 }
+
+func TestExternalRunnerNIC(t *testing.T) {
+	p := &pmox{}
+	p.cfg.Network.Bridge = "vmbr0"
+	p.cfg.Network.VLANTag = 123
+	var upgrade proxmox.IntOrBool
+	const nic = "virtio=02:00:00:00:00:AA,bridge=vmbr0,tag=123"
+	c := &proxmox.VirtualMachineConfig{CIType: "nocloud", CIUpgrade: &upgrade, Nets: map[string]string{"net0": nic}}
+	_, err := p.runnerMAC(c)
+	require.Error(t, err)
+	p.cfg.RunnerIsolation = "external"
+	for _, suffix := range []string{"", ",firewall=0", ",firewall=1", ",queues=2"} {
+		c.Nets["net0"] = nic + suffix
+		mac, err := p.runnerMAC(c)
+		require.NoError(t, err)
+		require.Equal(t, "02:00:00:00:00:aa", mac)
+	}
+	for _, bad := range []string{
+		nic + ",trunks=1", nic + ",tag=456", nic + ",bridge=vmbr1", nic + ",firewall=0,firewall=1", nic + ",firewall=2",
+		strings.Replace(nic, "vmbr0", "vmbr1", 1), strings.TrimSuffix(nic, ",tag=123"),
+		strings.Replace(nic, "virtio", "e1000", 1), nic + ",virtio=02:00:00:00:00:BB",
+	} {
+		c.Nets["net0"] = bad
+		_, err := p.runnerMAC(c)
+		require.Error(t, err, bad)
+	}
+	c.Nets["net0"], c.Nets["net1"] = nic, nic
+	_, err = p.runnerMAC(c)
+	require.Error(t, err)
+}
