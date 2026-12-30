@@ -24,7 +24,7 @@ import (
 // Exercise the real app and both HTTP clients, reading the generated seed
 // and simulating a guest agent with a non-registering JIT fixture.
 func TestLinuxReadiness(t *testing.T) {
-	for _, fault := range []string{"success", "external_success", "external_vlan", "external_denied", "external_drift", "external_seed", "seed", "spent", "before_mint", "before_write", "seed_changed", "lost_ack", "invalid_jit", "truncated", "wrong_instance", "generation"} {
+	for _, fault := range []string{"success", "external_success", "external_pool_denied", "external_vlan", "external_denied", "external_drift", "external_seed", "seed", "spent", "before_mint", "before_write", "seed_changed", "lost_ack", "invalid_jit", "truncated", "wrong_instance", "generation"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			o := identityRecoveryOptions(t)
@@ -35,6 +35,7 @@ func TestLinuxReadiness(t *testing.T) {
 			if external {
 				o.FirewallEnabled = false
 				o.RunnerIsolation = "external"
+				o.ResourcePool = "CI-Workers"
 				if fault == "external_vlan" {
 					nic = strings.Replace(nic, "tag=123", "tag=124", 1)
 				}
@@ -66,6 +67,14 @@ func TestLinuxReadiness(t *testing.T) {
 					// request another clone after the first has been deleted.
 					http.Error(w, "fixture exhausted", http.StatusConflict)
 					return
+				case strings.HasSuffix(path, "/clone"):
+					assertClonePool(t, r, o.ResourcePool)
+					if fault == "external_pool_denied" {
+						gh.SetStatistics(fakegithub.Statistics{})
+						denied.Store(true)
+						http.Error(w, "pool allocation denied", http.StatusForbidden)
+						return
+					}
 				case fault == "external_denied" && r.Method == http.MethodPut && strings.HasSuffix(path, "/qemu/10000/config"):
 					denied.Store(true)
 					http.Error(w, "cloud-init change denied", http.StatusForbidden)
@@ -178,6 +187,16 @@ func TestLinuxReadiness(t *testing.T) {
 			p.URL = proxy.URL
 			gh.SetStatistics(fakegithub.Statistics{TotalAssignedJobs: 1})
 			h := Start(t, o)
+			if fault == "external_pool_denied" {
+				require.Eventually(t, denied.Load, 20*time.Second, 100*time.Millisecond)
+				h.Stop(t)
+				require.Len(t, p.Snapshot(), 1)
+				require.Zero(t, starts.Load())
+				require.Zero(t, deletes.Load())
+				require.Zero(t, gh.JITMintCount())
+				require.Zero(t, writes.Load())
+				return
+			}
 			if success {
 				require.Eventually(t, func() bool { return renames.Load() == 1 }, 30*time.Second, 100*time.Millisecond)
 				require.Equal(t, int32(1), writes.Load())

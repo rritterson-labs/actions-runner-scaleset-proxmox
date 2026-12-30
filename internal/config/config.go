@@ -424,6 +424,8 @@ func (e ScaleSetEntry) asScaleSetConfig() ScaleSetConfig {
 
 // ProxmoxConfig configures the Proxmox VE connection and VM template/network.
 type ProxmoxConfig struct {
+	// ResourcePool is the pre-existing PVE destination pool for all worker clones.
+	ResourcePool string `yaml:"resource_pool,omitempty"`
 	// RunnerIsolation selects externally enforced isolation for the Linux pilot only.
 	RunnerIsolation string `yaml:"runner_isolation,omitempty"`
 	// Pin both fields to enable the single-use Linux image protocol.
@@ -1779,6 +1781,9 @@ func (c *Config) Validate() error {
 	if err := c.validateStruct(); err != nil {
 		return err
 	}
+	if pool := c.Proxmox.ResourcePool; pool != "" && !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`).MatchString(pool) {
+		return errors.New("proxmox.resource_pool must be a simple pool ID (1-64 characters, starting with a letter or digit)")
+	}
 	if err := c.validateRunnerGeneration(); err != nil {
 		return err
 	}
@@ -1841,6 +1846,9 @@ func (c *Config) validateRunnerGeneration() error {
 			return errors.New("runner_generation requires the Proxmox firewall unless runner_isolation is explicitly external")
 		}
 	case "external":
+		if c.Proxmox.ResourcePool == "" {
+			return errors.New("external runner_isolation requires proxmox.resource_pool")
+		}
 		fw := c.Proxmox.Firewall
 		if fw.Enabled || fw.SecurityGroup != "" || fw.DHCP != nil {
 			return errors.New("external runner_isolation conflicts with Proxmox firewall settings")

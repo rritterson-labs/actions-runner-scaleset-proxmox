@@ -151,6 +151,7 @@ proxmox:
     token_id: scaleset@pve!automation
     # token_secret must be supplied via SCALESET_PROXMOX_AUTH_TOKEN_SECRET
     # (not written into yaml).
+  # resource_pool: CI-Workers  # Existing PVE destination for all clones. Required for external isolation.
   template_vmid: 9000
   vmid_range: { min: 10000, max: 19999 }
   storage:

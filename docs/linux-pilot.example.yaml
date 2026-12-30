@@ -19,6 +19,7 @@ proxmox:
   auth:
     token_id: runner@pve!pilot
     # Supply SCALESET_PROXMOX_AUTH_TOKEN_SECRET through the service environment.
+  resource_pool: CI-Workers
   template_vmid: 9000
   vmid_range: { min: 10000, max: 10009 }
   runner_generation: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-123-1"

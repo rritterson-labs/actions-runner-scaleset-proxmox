@@ -2687,9 +2687,15 @@ func TestExternalRunnerIsolation(t *testing.T) {
 	cfg, err := config.Parse([]byte(external))
 	require.NoError(t, err)
 	require.Equal(t, "external", cfg.Proxmox.RunnerIsolation)
+	require.Equal(t, "CI-Workers", cfg.Proxmox.ResourcePool)
 	require.False(t, cfg.Proxmox.Firewall.Enabled)
 	require.Empty(t, cfg.Proxmox.Firewall.SecurityGroup)
 	for _, change := range [][2]string{
+		{"resource_pool: CI-Workers", ""},
+		{"resource_pool: CI-Workers", "resource_pool: '../other'"},
+		{"resource_pool: CI-Workers", "resource_pool: 'CI-Workers '"},
+		{"resource_pool: CI-Workers", "resource_pool: '*'"},
+		{"resource_pool: CI-Workers", "resource_pool: " + strings.Repeat("x", 65)},
 		{"runner_isolation: external", "firewall: { enabled: false }"},
 		{"runner_isolation: external", "runner_isolation: typo"},
 		{"runner_isolation: external", "runner_isolation: external\n  firewall: { enabled: true, security_group: runner }"},

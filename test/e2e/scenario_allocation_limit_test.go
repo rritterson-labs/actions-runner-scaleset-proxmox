@@ -3,7 +3,9 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -39,6 +41,7 @@ func TestWorkerAllocationCeiling(t *testing.T) {
 				o = identityInheritedJob(t)
 			}
 			o.MaxAllocatedWorkers = tc.limit
+			o.ResourcePool = "replacement-workers"
 			o.Capacity = &CapacitySpec{ReserveMemoryMB: 4096}
 			p, gh := o.FakeProxmox, o.FakeGitHub
 			p.SetNodeCapacity("pve1", 20<<30, 8)
@@ -95,6 +98,7 @@ func TestWorkerAllocationCeiling(t *testing.T) {
 					_, _ = w.Write(result.Body.Bytes())
 					return
 				case strings.HasSuffix(path, "/clone"):
+					assertClonePool(t, r, o.ResourcePool)
 					if !confirmed.Load() {
 						earlyClone.Store(true)
 					}
@@ -183,5 +187,25 @@ func TestWorkerAllocationCeiling(t *testing.T) {
 			require.Equal(t, int32(1), clones.Load())
 			t.Logf("replacement VM %d completed and was removed", id)
 		})
+	}
+}
+
+// Check the real client payload before forwarding it to the fake PVE server.
+func assertClonePool(t *testing.T, r *http.Request, want string) {
+	t.Helper()
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	var payload map[string]any
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Error(err)
+		return
+	}
+	got, present := payload["pool"]
+	if present != (want != "") || (present && got != want) {
+		t.Errorf("clone pool = %v (present %t), expected %q", got, present, want)
 	}
 }

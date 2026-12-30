@@ -84,7 +84,7 @@ type Options struct {
 	OmitMaxConcurrentRunners           bool
 	MaxAllocatedWorkers                int
 	RunnerGeneration, RunnerSnippetDir string
-	RunnerIsolation                    string
+	RunnerIsolation, ResourcePool      string
 
 	// Org is the GitHub org slug the orchestrator registers under.
 	// Defaults to "octocat". The fake accepts any value.
@@ -304,6 +304,7 @@ func Start(t testing.TB, opts Options) *Harness {
 		MaxAllocatedWorkers:  opts.MaxAllocatedWorkers,
 		RunnerGeneration:     opts.RunnerGeneration,
 		RunnerIsolation:      opts.RunnerIsolation,
+		ResourcePool:         opts.ResourcePool,
 		RunnerSnippetDir:     opts.RunnerSnippetDir,
 		RecycleMode:          opts.RecycleMode,
 		FirewallEnabled:      opts.FirewallEnabled,
@@ -560,7 +561,7 @@ type configValues struct {
 	OmitMaxConcurrentRunners           bool
 	MaxAllocatedWorkers                int
 	RunnerGeneration, RunnerSnippetDir string
-	RunnerIsolation                    string
+	RunnerIsolation, ResourcePool      string
 
 	// Cluster mode plumbing. When ClusterMode is "raft" the template
 	// emits the cluster.raft block; otherwise it's omitted
@@ -646,6 +647,7 @@ proxmox:
   runner_snippet_dir: "{{.RunnerSnippetDir}}"
   runner_generation: "{{.RunnerGeneration}}"
   runner_isolation: "{{.RunnerIsolation}}"
+  resource_pool: "{{.ResourcePool}}"
   vmid_range: { min: 10000, max: 10999 }
   storage:
     disk: local-lvm
