@@ -155,3 +155,42 @@ func TestExternalRunnerNIC(t *testing.T) {
 	_, err = p.runnerMAC(c)
 	require.Error(t, err)
 }
+
+func TestExternalSnippetSlotReuse(t *testing.T) {
+	p := &pmox{}
+	dir := t.TempDir()
+	p.cfg.RunnerSnippetDir = dir
+	p.cfg.Storage.Snippets = "runner-seeds"
+	marker := filepath.Join(dir, ".runner-storage")
+	require.NoError(t, os.WriteFile(marker, []byte("other\n"), 0600))
+	vm := &VM{VMID: 10000, InstanceID: "iid-first"}
+	_, first := p.snippets(vm, "02:00:00:00:ab:01")
+	require.ErrorContains(t, p.publishSeed(first), "marker")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	require.NoError(t, os.WriteFile(marker, []byte("runner-seeds\n"), 0600))
+	require.NoError(t, p.publishSeed(first))
+	metadata := filepath.Join(dir, "runner-10000-meta.yaml")
+	old, err := os.Stat(metadata)
+	require.NoError(t, err)
+	vm.InstanceID = "iid-second"
+	_, second := p.snippets(vm, "02:00:00:00:ab:02")
+	require.NoError(t, p.publishSeed(second))
+	for name, want := range second {
+		path := filepath.Join(dir, name)
+		fi, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0640), fi.Mode().Perm())
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want, string(data))
+		if path == metadata {
+			require.False(t, os.SameFile(old, fi))
+		}
+	}
+	entries, err = os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 4)
+}

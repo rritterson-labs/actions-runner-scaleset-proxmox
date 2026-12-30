@@ -24,7 +24,7 @@ import (
 // Exercise the real app and both HTTP clients, reading the generated seed
 // and simulating a guest agent with a non-registering JIT fixture.
 func TestLinuxReadiness(t *testing.T) {
-	for _, fault := range []string{"success", "external_success", "external_vlan", "external_drift", "external_seed", "seed", "spent", "before_mint", "before_write", "seed_changed", "lost_ack", "invalid_jit", "truncated", "wrong_instance", "generation"} {
+	for _, fault := range []string{"success", "external_success", "external_vlan", "external_denied", "external_drift", "external_seed", "seed", "spent", "before_mint", "before_write", "seed_changed", "lost_ack", "invalid_jit", "truncated", "wrong_instance", "generation"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			o := identityRecoveryOptions(t)
@@ -51,7 +51,7 @@ func TestLinuxReadiness(t *testing.T) {
 			for k, v := range map[string]any{"net0": nic, "citype": "nocloud", "ciupgrade": 0} {
 				require.NoError(t, o.FakeProxmox.SetVMConfig(9000, k, v))
 			}
-			var unavailable atomic.Bool
+			var unavailable, denied atomic.Bool
 			p, gh := o.FakeProxmox, o.FakeGitHub
 			var probes, writes, renames, starts, deletes atomic.Int32
 			original := p.Config.Handler
@@ -66,7 +66,25 @@ func TestLinuxReadiness(t *testing.T) {
 					// request another clone after the first has been deleted.
 					http.Error(w, "fixture exhausted", http.StatusConflict)
 					return
+				case fault == "external_denied" && r.Method == http.MethodPut && strings.HasSuffix(path, "/qemu/10000/config"):
+					denied.Store(true)
+					http.Error(w, "cloud-init change denied", http.StatusForbidden)
+					return
 				case strings.HasSuffix(path, "/status/start"):
+					if external {
+						found := false
+						for _, vm := range p.Snapshot() {
+							if vm.VMID == 10000 {
+								found = true
+								if vm.Config["net0"] != nic || vm.Running {
+									t.Error("unexpected change to inherited access port or VM state")
+								}
+							}
+						}
+						if !found {
+							t.Error("missing worker before start")
+						}
+					}
 					data, err := os.ReadFile(filepath.Join(o.RunnerSnippetDir, "runner-10000-network.yaml"))
 					if err != nil || !strings.Contains(string(data), "02:00:00:00:ab:01") {
 						t.Error("start before MAC-matched seed binding")
@@ -178,7 +196,8 @@ func TestLinuxReadiness(t *testing.T) {
 				return
 			}
 			require.Eventually(t, func() bool { return deletes.Load() > 0 && len(p.Snapshot()) == 1 }, 30*time.Second, 100*time.Millisecond)
-			if fault == "seed" || fault == "external_vlan" || fault == "external_seed" {
+			require.Equal(t, fault == "external_denied", denied.Load())
+			if fault == "seed" || fault == "external_vlan" || fault == "external_seed" || fault == "external_denied" {
 				require.Zero(t, starts.Load())
 			} else {
 				require.Equal(t, int32(1), starts.Load())

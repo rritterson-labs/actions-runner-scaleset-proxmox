@@ -4,6 +4,22 @@ This opt-in pilot targets the [Ubuntu runner image](https://github.com/rritterso
 
 The [example configuration](linux-pilot.example.yaml) uses a dedicated repository, GitHub App, single node, linked clones and loopback metrics. The included IDs, storage, bridge, VLAN and generation are placeholders. Supply the App key outside Git and inject SCALESET_PROXMOX_AUTH_TOKEN_SECRET through a protected service environment. Build this reviewed fork with `go build -trimpath -o bin/scaleset ./cmd/scaleset`. Upstream releases lack these changes.
 
+## Hosted evidence and private checks
+
+Same-repository pull requests produce a three-day Linux amd64 controller candidate from the Build job. Require the reviewed source and all CI checks to pass before considering it. In a fresh directory verify `sha256sum --strict -c SHA256SUMS` and compare REVISION against the GitHub checkout merge commit. This identifies the controller build independently of the guest generation. The candidate is unsigned. Checksums detect transfer errors. Keep the controller stopped until the private pilot is approved.
+
+The hosted simulators use a private temporary directory and synthetic credentials. They check snippet replacement, file modes, mount marker mismatch, denied cloud-init updates, the inherited access port, drift during admission and retirement after a job. Verify the following operations independently with the provisioning identity against authorized disposable resources before enabling a real assignment.
+
+| Scope | Positive evidence | Negative evidence |
+|---|---|---|
+| Inventory and placement | Compare controller visibility with independent inventory for the whole reserved range and template | Reject a hidden or conflicting allocation |
+| Template and workers | Clone from the approved template, set ownership, CPU, memory and custom cloud-init, observe task completion | Verify no mutation rights over unrelated guests or the source template |
+| Storage | Allocate and delete a private linked clone and EFI volume, verify the base survives | Verify no write access to unrelated images or snippets |
+| Guest agent | Read readiness and deliver an inert payload on an owned disposable worker | Verify denial on an out-of-scope test fixture |
+| Snippets | Confirm the service account can replace files and the hypervisor can read them with the deployed mount and service sandbox | Verify a worker cannot read or write the share and an unmounted path fails closed |
+
+Keep an independent cleanup identity. Test denied operations using controlled fixtures only. If a failure leaves an ambiguous clone, stop and reconcile by ownership before any retry. Neither a simulated 403 nor a dedicated VMID range establishes the actual Proxmox grants.
+
 ## Prerequisites
 
 - Use one standalone process and one scale set with one profile. Set both max_concurrent_runners and max_allocated_workers to 1, hot_size and warm_size to 0 and recycle_mode to destroy. Omit schedules, canaries and profile network overrides. Keep the admin API disabled. Reserve an exclusive VMID range and name prefix. Keep templates outside it.
