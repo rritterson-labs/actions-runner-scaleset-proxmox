@@ -428,6 +428,9 @@ type ProxmoxConfig struct {
 	ResourcePool string `yaml:"resource_pool,omitempty"`
 	// RunnerIsolation selects externally enforced isolation for the Linux pilot only.
 	RunnerIsolation string `yaml:"runner_isolation,omitempty"`
+	// Optional fixed IPv4 endpoints for the generation-checked runner image.
+	RunnerDNS []string `yaml:"runner_dns,omitempty"`
+	RunnerNTP []string `yaml:"runner_ntp,omitempty"`
 	// Pin both fields to enable the single-use Linux image protocol.
 	RunnerSnippetDir   string         `yaml:"runner_snippet_dir,omitempty"`
 	RunnerGeneration   string         `yaml:"runner_generation,omitempty"`
@@ -1831,7 +1834,22 @@ func (c *Config) validateStruct() error {
 
 func (c *Config) validateRunnerGeneration() error {
 	gen := c.Proxmox.RunnerGeneration
-	if gen == "" && c.Proxmox.RunnerSnippetDir == "" && c.Proxmox.RunnerIsolation == "" {
+	dns, ntp := c.Proxmox.RunnerDNS, c.Proxmox.RunnerNTP
+	if len(dns)+len(ntp) > 0 {
+		if len(dns) < 1 || len(dns) > 3 || len(ntp) < 1 || len(ntp) > 4 {
+			return errors.New("configure runner_dns (1-3 addresses) and runner_ntp (1-4 addresses) together")
+		}
+		for _, servers := range [][]string{dns, ntp} {
+			seen := make(map[string]bool)
+			for _, server := range servers {
+				addr, err := netip.ParseAddr(server)
+				if err != nil || !addr.Is4() || !addr.IsGlobalUnicast() || seen[server] {
+					return errors.New("runner_dns and runner_ntp each require distinct unicast IPv4 literals")
+				}
+				seen[server] = true
+			}
+		}
+	} else if gen == "" && c.Proxmox.RunnerSnippetDir == "" && c.Proxmox.RunnerIsolation == "" {
 		return nil
 	}
 	if !regexp.MustCompile(`^[a-f0-9]{40}-[1-9][0-9]{0,19}-[1-9][0-9]{0,19}$`).MatchString(gen) {

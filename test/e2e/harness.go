@@ -647,6 +647,10 @@ proxmox:
   runner_snippet_dir: "{{.RunnerSnippetDir}}"
   runner_generation: "{{.RunnerGeneration}}"
   runner_isolation: "{{.RunnerIsolation}}"
+{{- if .RunnerIsolation }}
+  runner_dns: [1.1.1.1, 1.0.0.1]
+  runner_ntp: [129.6.15.28, 132.163.97.1, 132.163.96.1]
+{{- end }}
   resource_pool: "{{.ResourcePool}}"
   vmid_range: { min: 10000, max: 10999 }
   storage:

@@ -194,3 +194,23 @@ func TestExternalSnippetSlotReuse(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 4)
 }
+
+func TestRunnerFixedSources(t *testing.T) {
+	p := &pmox{}
+	p.cfg.RunnerDNS = []string{"1.1.1.1", "1.0.0.1"}
+	p.cfg.RunnerNTP = []string{"129.6.15.28", "132.163.97.1", "132.163.96.1"}
+	vm := &VM{VMID: 10000, InstanceID: "iid-test"}
+	_, files := p.snippets(vm, "02:00:00:00:ab:01")
+	for _, kind := range []string{"user", "network"} {
+		data, err := os.ReadFile("testdata/fixed-" + kind + ".yaml")
+		require.NoError(t, err)
+		require.Equal(t, string(data), files["runner-10000-"+kind+".yaml"])
+	}
+	p.cfg.RunnerDNS = []string{"192.0.2.1"}
+	p.cfg.RunnerNTP = []string{"192.0.2.2"}
+	_, other := p.snippets(vm, "02:00:00:00:ab:02")
+	require.Contains(t, other["runner-10000-network.yaml"], "addresses: [192.0.2.1]")
+	require.Contains(t, other["runner-10000-user.yaml"], "server 192.0.2.2 iburst")
+	require.NotContains(t, other["runner-10000-user.yaml"], "129.6.15.28")
+	require.Equal(t, files["runner-10000-meta.yaml"], other["runner-10000-meta.yaml"])
+}

@@ -98,6 +98,10 @@ func TestLinuxReadiness(t *testing.T) {
 					if err != nil || !strings.Contains(string(data), "02:00:00:00:ab:01") {
 						t.Error("start before MAC-matched seed binding")
 					}
+					user, readErr := os.ReadFile(filepath.Join(o.RunnerSnippetDir, "runner-10000-user.yaml"))
+					if readErr != nil || strings.Contains(string(data), "addresses: [1.1.1.1, 1.0.0.1]") != external || strings.Contains(string(user), "server 132.163.96.1 iburst") != external {
+						t.Error("incorrect runner DNS or time settings before boot")
+					}
 					starts.Add(1)
 				case strings.HasSuffix(path, "/agent/exec"):
 					var req struct {

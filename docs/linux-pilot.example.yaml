@@ -22,6 +22,8 @@ proxmox:
   resource_pool: CI-Workers
   template_vmid: 9000
   vmid_range: { min: 10000, max: 10009 }
+  runner_dns: [1.1.1.1, 1.0.0.1]
+  runner_ntp: [129.6.15.28, 132.163.97.1, 132.163.96.1]
   runner_generation: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-123-1"
   runner_snippet_dir: /srv/runner-snippets
   storage: { disk: local-lvm, snippets: runner-seeds }

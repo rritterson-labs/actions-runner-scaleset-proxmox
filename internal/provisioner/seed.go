@@ -56,10 +56,45 @@ func (p *pmox) snippets(vm *VM, mac string) (string, map[string]string) {
 	prefix := fmt.Sprintf("runner-%d-", vm.VMID)
 	storage := p.cfg.Storage.Snippets + ":snippets/" + prefix
 	custom := "user=" + storage + "user.yaml,network=" + storage + "network.yaml,meta=" + storage + "meta.yaml"
+	user := fmt.Sprintf("#cloud-config\nhostname: runner-%d\nusers: []\ndisable_root: true\nssh_pwauth: false\n", vm.VMID)
+	network := fmt.Sprintf("version: 2\nethernets:\n  primary:\n    match:\n      macaddress: %q\n    dhcp4: true\n    dhcp-identifier: mac\n", mac)
+	if len(p.cfg.RunnerDNS) == 0 {
+		user += "package_upgrade: false\n"
+	} else {
+		// Config validation restricts both lists to IPv4 literals. Replace the
+		// main configuration so DHCP and distro source directories cannot add peers.
+		network += fmt.Sprintf(`    dhcp4-overrides:
+      use-dns: false
+      use-ntp: false
+    nameservers:
+      addresses: [%s]
+    accept-ra: true
+`, strings.Join(p.cfg.RunnerDNS, ", "))
+		user += `package_update: false
+package_upgrade: false
+write_files:
+  - path: /etc/chrony/chrony.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+`
+		for _, peer := range p.cfg.RunnerNTP {
+			user += "      server " + peer + " iburst minpoll 8 maxpoll 12\n"
+		}
+		user += `      driftfile /var/lib/chrony/chrony.drift
+      maxupdateskew 100.0
+      rtcsync
+      makestep 1 3
+      leapseclist /usr/share/zoneinfo/leap-seconds.list
+      port 0
+runcmd:
+  - [systemctl, restart, chrony.service]
+`
+	}
 	return custom, map[string]string{
 		prefix + "meta.yaml":    "instance-id: " + vm.InstanceID + "\n",
-		prefix + "user.yaml":    fmt.Sprintf("#cloud-config\nhostname: runner-%d\nusers: []\ndisable_root: true\nssh_pwauth: false\npackage_upgrade: false\n", vm.VMID),
-		prefix + "network.yaml": fmt.Sprintf("version: 2\nethernets:\n  primary:\n    match:\n      macaddress: %q\n    dhcp4: true\n    dhcp-identifier: mac\n", mac),
+		prefix + "user.yaml":    user,
+		prefix + "network.yaml": network,
 	}
 }
 

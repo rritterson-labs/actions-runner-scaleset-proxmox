@@ -41,9 +41,13 @@ This explicitly opts out of controller-managed firewall calls and security group
 
 The controller cannot verify switch or gateway policy. Confirm allowed egress and denied internal routes with an inert clone, including IPv6, and account for same-VLAN traffic that can bypass a gateway. Keep the controller off the worker network. Reassess before increasing capacity. Generation checks, seed binding, one-worker limits, zero standbys and destroy-only recycling still apply.
 
+## Fixed DNS and time sources
+
+The example sets both `proxmox.runner_dns` and `proxmox.runner_ntp`. Use only approved IPv4 literals, with one to three resolvers and one to four time servers. Omit both to retain DHCP DNS and the image time configuration. When set, the worker still uses DHCPv4, accepts IPv6 router advertisements and ignores DHCPv4 DNS and time options. Control IPv6 DNS advertisements and egress at the network boundary. NoCloud writes a complete Chrony configuration and restarts Chrony. Only the supplied peers are used, over UDP 123 without NTS. Confirm the active sources, DNS over UDP and TCP 53, synchronized time and external policy before delivery.
+
 ## Lifecycle
 
-After the clone configuration settles, the controller reads back the final MAC and publishes three nonsecret files named runner-VMID-{user,network,meta}.yaml while stopped. These remain until replaced on slot reuse. The hostname is runner-VMID. Network v2 uses DHCPv4 with MAC identifier, no forced rename and DHCP DNS. Metadata gets a fresh iid-UUID per start. Custom snippets override generated data, so the controller checks the actual file contents and cicustom references. The generated metadata dump cannot establish this identity.
+After the clone configuration settles, the controller reads back the final MAC and publishes three nonsecret files named runner-VMID-{user,network,meta}.yaml while stopped. These remain until replaced on slot reuse. The hostname is runner-VMID. Network v2 uses DHCPv4 with MAC identifier, no forced rename and the configured resolver policy. Metadata gets a fresh iid-UUID per start. Custom snippets override generated data, so the controller checks the actual file contents and cicustom references. The generated metadata dump cannot establish this identity.
 
 The startup budget is 90 seconds from the start request including any reboots. The controller polls the fixed runner-ready --json command every second while starting or the agent is unavailable. It accepts only the pinned generation and instance, then binds the ready boot UUID. The pool reserves that worker before the scaler rechecks the report and assignment. After mint and registration binding, a final check precedes the single delivery attempt. Each recheck has a 30-second context. An unavailable storage mount can block filesystem calls independently of HTTP timeouts.
 
