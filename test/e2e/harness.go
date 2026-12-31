@@ -245,7 +245,16 @@ const (
 	adminSecret        = "fake-admin-secret"
 )
 
+// Start launches a test controller and waits until it is ready.
 func Start(t testing.TB, opts Options) *Harness {
+	t.Helper()
+	h := startWithoutWaiting(t, opts)
+	h.WaitReady(t, 30*time.Second)
+	return h
+}
+
+// Recovery tests need to observe a listener that must remain unready.
+func startWithoutWaiting(t testing.TB, opts Options) *Harness {
 	t.Helper()
 	multi := len(opts.Scalesets) > 0
 	opts = applyOptionDefaults(opts)
@@ -414,8 +423,6 @@ func Start(t testing.TB, opts Options) *Harness {
 		t:           t,
 	}
 	t.Cleanup(func() { h.Stop(t) })
-
-	h.WaitReady(t, 30*time.Second)
 	return h
 }
 

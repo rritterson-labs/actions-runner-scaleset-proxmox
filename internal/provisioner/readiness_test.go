@@ -214,3 +214,17 @@ func TestRunnerFixedSources(t *testing.T) {
 	require.NotContains(t, other["runner-10000-user.yaml"], "129.6.15.28")
 	require.Equal(t, files["runner-10000-meta.yaml"], other["runner-10000-meta.yaml"])
 }
+
+func TestCloneRejectsReusedTemplateID(t *testing.T) {
+	t.Parallel()
+	fp := fakeproxmox.New(t, fakeproxmox.Options{})
+	p := newTestProvisioner(t, fp.Server, "pve1")
+	require.NoError(t, p.discoverTemplateNode(t.Context()))
+	fp.SeedVM("pve1", 9000, "replacement", false, nil)
+	before := fp.Snapshot()
+	_, err := p.Clone(t.Context(), CloneOptions{
+		NewVMID: 10000, Name: "gh-runner-test-10000", Node: "pve1", Linked: true,
+	})
+	require.ErrorIs(t, err, ErrTemplateNotFound)
+	require.Equal(t, before, fp.Snapshot())
+}

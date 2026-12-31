@@ -426,7 +426,12 @@ func newProxmoxClient(cfg config.ProxmoxConfig) *proxmox.Client {
 	// Silence the retryable-http default logger; orchestrator logs the
 	// final outcome via the provisioner's slog.
 	retry.Logger = nil
-	retry.ErrorHandler = func(resp *http.Response, _ error, _ int) (*http.Response, error) {
+	retry.ErrorHandler = func(resp *http.Response, err error, _ int) (*http.Response, error) {
+		// A canceled request or transport failure may have no response.
+		// Preserve the cause instead of returning an invalid (nil, nil).
+		if resp == nil {
+			return nil, err
+		}
 		// Returning the last response (not an error) lets the typed
 		// Proxmox client handle the HTTP status normally, including its
 		// own 4xx/5xx error decoding.
@@ -493,6 +498,32 @@ var templateDiscoveryTimeoutPerNode = 30 * time.Second
 // Tests may override this.
 var listOwnedVMsTimeoutPerNode = 15 * time.Second
 
+// preferTemplateNode uses cluster inventory only to order the normal scan.
+// Querying a VM on non-owning nodes can return retryable HTTP 500s. A
+// stale or unavailable hint must never replace the template checks.
+func (p *pmox) preferTemplateNode(ctx context.Context, statuses proxmox.NodeStatuses, vmid int) {
+	if len(statuses) < 2 || vmid <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var resources proxmox.ClusterResources
+	if err := p.cli.Get(ctx, "/cluster/resources", &resources); err != nil {
+		return
+	}
+	for _, r := range resources {
+		if r == nil || r.Type != "qemu" || r.Node == "" || r.VMID != uint64(vmid) {
+			continue
+		}
+		for i, ns := range statuses {
+			if ns != nil && ns.Node == r.Node {
+				statuses[0], statuses[i] = statuses[i], statuses[0]
+				return
+			}
+		}
+	}
+}
+
 // discoverTemplateNode walks the cluster to find the node hosting the
 // configured template VMID. If a node has the VMID but the VM isn't a
 // template, the scan continues (the VMID might appear on multiple nodes
@@ -506,17 +537,30 @@ func (p *pmox) discoverTemplateNode(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("provisioner: list nodes: %w", err)
 	}
+	p.preferTemplateNode(ctx, statuses, p.cfg.TemplateVMID)
 	var nonTemplateHits []string
 	for _, ns := range statuses {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if ns == nil || ns.Node == "" {
+			return errors.New("incomplete node inventory during template discovery")
+		}
 		nodeCtx, cancel := context.WithTimeout(ctx, templateDiscoveryTimeoutPerNode)
 		node, err := p.cli.Node(nodeCtx, ns.Node)
 		if err != nil {
 			cancel()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			p.log.Warn("provisioner: get node failed; continuing scan", "node", ns.Node, "err", err)
 			continue
 		}
 		vm, err := node.VirtualMachine(nodeCtx, p.cfg.TemplateVMID)
 		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			continue
 		}
@@ -567,7 +611,9 @@ func (p *pmox) validateFirewallSecurityGroup(ctx context.Context) error {
 }
 
 func isTemplate(vm *proxmox.VirtualMachine) bool {
-	return bool(vm.Template)
+	// The status decoder treats even numeric 0 as true. Require the
+	// independently decoded configuration flag as well.
+	return vm != nil && bool(vm.Template) && vm.VirtualMachineConfig != nil && bool(vm.VirtualMachineConfig.Template)
 }
 
 // Clone clones the template VM into NewVMID on opts.Node, applies our owner
@@ -600,6 +646,10 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 		return nil, fmt.Errorf("get template vm: %w", err)
 	}
 
+	// The VMID may have been reused since startup.
+	if !isTemplate(templateVM) {
+		return nil, fmt.Errorf("%w: vmid=%d no longer a template", ErrTemplateNotFound, templateVMID)
+	}
 	newID, task, err := templateVM.Clone(ctx, buildLibCloneOptions(opts, templateNodeName, p.cfg.ResourcePool))
 	if err != nil {
 		return nil, fmt.Errorf("issue clone: %w", err)

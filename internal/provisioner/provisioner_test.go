@@ -550,7 +550,13 @@ func TestIsTemplate(t *testing.T) {
 	t.Parallel()
 	// Sanity check on the helper used by template discovery.
 	vm := &proxmox.VirtualMachine{Template: proxmox.IsTemplate(true)}
+	require.False(t, isTemplate(vm))
+	vm.VirtualMachineConfig = &proxmox.VirtualMachineConfig{}
+	require.False(t, isTemplate(vm))
+	vm.VirtualMachineConfig.Template = true
 	require.True(t, isTemplate(vm))
+	vm.Template = false
+	require.False(t, isTemplate(vm))
 }
 
 // TestClassifyProxmoxError covers the three detection layers:
@@ -1566,6 +1572,76 @@ func TestGuestInventoryFailureIsNotAnEmptyCluster(t *testing.T) {
 			require.Error(t, err)
 			require.Nil(t, inventory.CanReap)
 			require.Nil(t, inventory.Occupied)
+		})
+	}
+}
+
+// A shutdown during discovery must not turn into a missing-template alarm.
+func TestDiscoverTemplateNode_CancelDuringScan(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/nodes", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"node":"first"},{"node":"second"}]}`)
+	})
+	mux.HandleFunc("/nodes/first/status", func(_ http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	cfg := config.ProxmoxConfig{
+		Endpoint: srv.URL, Auth: config.ProxmoxAuth{TokenID: "a!b", TokenSecret: "x"},
+		TemplateVMID: 9000,
+	}
+	p := &pmox{cfg: cfg, cli: newProxmoxClient(cfg), log: quietLogger()}
+	require.ErrorIs(t, p.discoverTemplateNode(ctx), context.Canceled)
+	require.Empty(t, p.templateNode)
+}
+
+func TestDiscoverTemplateNode_InventoryHint(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		hint           string
+		wantFirstCalls int32
+	}{
+		{"current", "owner", 0},
+		{"stale", "other", 1},
+		{"unavailable", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var firstCalls atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("/nodes", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"data":[{"node":"other"},{"node":"owner"}]}`)
+			})
+			mux.HandleFunc("/cluster/resources", func(w http.ResponseWriter, _ *http.Request) {
+				if tc.hint == "" {
+					http.Error(w, "no inventory", http.StatusForbidden)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"data":[{"type":"qemu","vmid":9000,"node":%q,"template":1}]}`, tc.hint)
+			})
+			mux.HandleFunc("/nodes/{node}/status", func(w http.ResponseWriter, r *http.Request) {
+				if r.PathValue("node") == "other" {
+					firstCalls.Add(1)
+				}
+				_, _ = io.WriteString(w, `{"data":{}}`)
+			})
+			mux.HandleFunc("/nodes/{node}/qemu/9000/", func(w http.ResponseWriter, r *http.Request) {
+				template := 0
+				if r.PathValue("node") == "owner" {
+					template = 1
+				}
+				_, _ = fmt.Fprintf(w, `{"data":{"vmid":9000,"template":%d,"name":"test","status":"stopped"}}`, template)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			cfg := config.ProxmoxConfig{Endpoint: srv.URL, TemplateVMID: 9000, Auth: config.ProxmoxAuth{TokenID: "a!b", TokenSecret: "x"}}
+			p := &pmox{cfg: cfg, cli: newProxmoxClient(cfg), log: quietLogger()}
+			require.NoError(t, p.discoverTemplateNode(t.Context()))
+			require.Equal(t, "owner", p.templateNode)
+			require.Equal(t, tc.wantFirstCalls, firstCalls.Load())
 		})
 	}
 }

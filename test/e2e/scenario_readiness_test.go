@@ -24,13 +24,26 @@ import (
 // Exercise the real app and both HTTP clients, reading the generated seed
 // and simulating a guest agent with a non-registering JIT fixture.
 func TestLinuxReadiness(t *testing.T) {
-	for _, fault := range []string{"success", "external_success", "external_pool_denied", "external_vlan", "external_denied", "external_drift", "external_seed", "seed", "spent", "before_mint", "before_write", "seed_changed", "lost_ack", "invalid_jit", "truncated", "wrong_instance", "generation"} {
+	results := map[string]string{
+		"success": "succeeded", "external_success": "succeeded",
+		"external_failure": "failed", "external_cancel": "canceled", "external_timeout": "timed_out",
+	}
+	for _, fault := range []string{
+		"success", "external_success", "external_failure", "external_cancel", "external_timeout",
+		"external_storage_lost", "external_never_ready", "external_stop_booting", "external_withdraw",
+		"external_pool_denied", "external_vlan", "external_denied", "external_drift",
+		"external_seed", "seed", "spent", "before_mint", "before_write", "seed_changed",
+		"lost_ack", "invalid_jit", "truncated", "wrong_instance", "generation",
+	} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			o := identityRecoveryOptions(t)
 			o.MaxAllocatedWorkers = 1
 			external := strings.HasPrefix(fault, "external_")
-			success := fault == "success" || fault == "external_success"
+			result, completes := results[fault]
+			if fault == "external_never_ready" && testing.Short() {
+				t.Skip("exercises the full 90-second admission deadline")
+			}
 			nic := "virtio=02:00:00:00:AB:01,bridge=vmbr0,tag=123"
 			if external {
 				o.FirewallEnabled = false
@@ -55,6 +68,7 @@ func TestLinuxReadiness(t *testing.T) {
 			var unavailable, denied atomic.Bool
 			p, gh := o.FakeProxmox, o.FakeGitHub
 			var probes, writes, renames, starts, deletes atomic.Int32
+			var started, deleted atomic.Int64
 			original := p.Config.Handler
 			proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				path := r.URL.Path
@@ -102,6 +116,7 @@ func TestLinuxReadiness(t *testing.T) {
 					if readErr != nil || strings.Contains(string(data), "addresses: [1.1.1.1, 1.0.0.1]") != external || strings.Contains(string(user), "server 132.163.96.1 iburst") != external {
 						t.Error("incorrect runner DNS or time settings before boot")
 					}
+					started.Store(time.Now().UnixMilli())
 					starts.Add(1)
 				case strings.HasSuffix(path, "/agent/exec"):
 					var req struct {
@@ -111,7 +126,7 @@ func TestLinuxReadiness(t *testing.T) {
 						t.Error(err)
 					}
 					if slices.Equal(req.Command, []string{"/usr/local/libexec/runner-ready", "--json"}) {
-						if success && !unavailable.Swap(true) {
+						if completes && !unavailable.Swap(true) {
 							http.Error(w, "agent not running", 500)
 							return
 						}
@@ -136,7 +151,7 @@ func TestLinuxReadiness(t *testing.T) {
 					if n <= 3 && gh.JITMintCount() != 0 {
 						t.Error("premature mint")
 					}
-					if n == 1 {
+					if n == 1 || fault == "external_never_ready" {
 						state = "starting"
 						instance = ""
 						boot = "16c57cfb-38fc-4500-a180-d15853bfc3b8"
@@ -155,6 +170,11 @@ func TestLinuxReadiness(t *testing.T) {
 					}
 					if fault == "external_drift" && n == 4 {
 						if err := p.SetVMConfig(10000, "net0", nic+",trunks=200"); err != nil {
+							t.Error(err)
+						}
+					}
+					if fault == "external_storage_lost" && n == 4 {
+						if err := os.Remove(filepath.Join(o.RunnerSnippetDir, ".runner-storage")); err != nil {
 							t.Error(err)
 						}
 					}
@@ -183,6 +203,7 @@ func TestLinuxReadiness(t *testing.T) {
 					writes.Add(1)
 				case strings.HasSuffix(path, "/qemu/10000") && r.Method == "DELETE":
 					gh.SetStatistics(fakegithub.Statistics{})
+					deleted.Store(time.Now().UnixMilli())
 					deletes.Add(1)
 				}
 				original.ServeHTTP(w, r)
@@ -191,6 +212,25 @@ func TestLinuxReadiness(t *testing.T) {
 			p.URL = proxy.URL
 			gh.SetStatistics(fakegithub.Statistics{TotalAssignedJobs: 1})
 			h := Start(t, o)
+			if fault == "external_stop_booting" || fault == "external_withdraw" {
+				require.Eventually(t, func() bool { return probes.Load() > 0 }, 20*time.Second, 20*time.Millisecond)
+				if fault == "external_stop_booting" {
+					// Stop the process between the starting and ready reports.
+					h.Stop(t)
+				} else {
+					// The job was canceled before GitHub assigned a runner.
+					gh.SetStatistics(fakegithub.Statistics{})
+					require.NoError(t, gh.PostJobResult("", 0, "canceled"))
+					require.Eventually(t, func() bool { return len(p.Snapshot()) == 1 }, 20*time.Second, 50*time.Millisecond)
+				}
+				require.Len(t, p.Snapshot(), 1)
+				require.Equal(t, int32(1), starts.Load())
+				require.Equal(t, int32(1), deletes.Load())
+				require.Zero(t, gh.JITMintCount())
+				require.Zero(t, writes.Load())
+				require.Zero(t, renames.Load())
+				return
+			}
 			if fault == "external_pool_denied" {
 				require.Eventually(t, denied.Load, 20*time.Second, 100*time.Millisecond)
 				h.Stop(t)
@@ -201,7 +241,7 @@ func TestLinuxReadiness(t *testing.T) {
 				require.Zero(t, writes.Load())
 				return
 			}
-			if success {
+			if completes {
 				require.Eventually(t, func() bool { return renames.Load() == 1 }, 30*time.Second, 100*time.Millisecond)
 				require.Equal(t, int32(1), writes.Load())
 				require.Equal(t, int32(4), probes.Load())
@@ -213,19 +253,31 @@ func TestLinuxReadiness(t *testing.T) {
 				require.NoError(t, gh.PostJobStarted(name, jit))
 				identityAwaitRunning(t, h)
 				gh.SetStatistics(fakegithub.Statistics{})
-				require.NoError(t, gh.PostJobCompleted(name, jit))
+				require.NoError(t, gh.PostJobResult(name, jit, result))
 				require.Eventually(t, func() bool { return len(p.Snapshot()) == 1 && slices.Contains(gh.RunnerDeletions(), int64(jit)) }, 25*time.Second, 100*time.Millisecond)
 				require.Equal(t, 1, gh.JITMintCount())
 				return
 			}
-			require.Eventually(t, func() bool { return deletes.Load() > 0 && len(p.Snapshot()) == 1 }, 30*time.Second, 100*time.Millisecond)
+			limit := 30 * time.Second
+			if fault == "external_never_ready" {
+				limit = 115 * time.Second
+			}
+			require.Eventually(t, func() bool { return deletes.Load() > 0 && len(p.Snapshot()) == 1 }, limit, 100*time.Millisecond)
+			if fault == "external_never_ready" {
+				elapsed := time.Duration(deleted.Load()-started.Load()) * time.Millisecond
+				// Include the API's start and shutdown tasks, plus polling jitter.
+				require.GreaterOrEqual(t, elapsed, 89*time.Second)
+				require.Less(t, elapsed, 105*time.Second)
+				require.Greater(t, probes.Load(), int32(1))
+				t.Logf("unready guest retired after %s without registration", elapsed)
+			}
 			require.Equal(t, fault == "external_denied", denied.Load())
 			if fault == "seed" || fault == "external_vlan" || fault == "external_seed" || fault == "external_denied" {
 				require.Zero(t, starts.Load())
 			} else {
 				require.Equal(t, int32(1), starts.Load())
 			}
-			if fault == "external_drift" || fault == "before_write" || fault == "seed_changed" || fault == "invalid_jit" || fault == "lost_ack" {
+			if fault == "external_storage_lost" || fault == "external_drift" || fault == "before_write" || fault == "seed_changed" || fault == "invalid_jit" || fault == "lost_ack" {
 				require.Equal(t, 1, gh.JITMintCount())
 				require.Contains(t, gh.RunnerDeletions(), int64(firstJITRunnerID))
 			} else {
