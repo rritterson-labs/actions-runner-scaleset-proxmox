@@ -74,7 +74,7 @@ func (w *worker) onCancel(cancel context.CancelFunc) func() bool {
 }
 
 func (w *worker) routeInvalidated() bool {
-	return context.Cause(w.ctx) == errRoutes
+	return errors.Is(context.Cause(w.ctx), errRoutes)
 }
 
 // Controller has one active process. A new instance always starts drained.
