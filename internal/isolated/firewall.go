@@ -6,7 +6,7 @@ import (
 	"slices"
 )
 
-// Change describes an intent for a generation-fenced adapter, never a direct
+// Change describes an intent for a fixed guest adapter, never a direct
 // API request. No generic policy writer and no shared-object mutations.
 type Change struct {
 	Method, Path string
@@ -14,7 +14,7 @@ type Change struct {
 }
 
 // FirewallPlan requires a fresh stopped slot. Any inherited firewall state
-// must be reconciled under independent ownership before calling this planner.
+// must be reconciled under verified ownership before calling this planner.
 func (r Record) FirewallPlan(p Profile, stopped, disconnected, empty bool, observedPolicy string) ([]Change, error) {
 	b := r.Binding
 	if b.ProfileHash != p.hash() || !stopped || !disconnected || !empty || p.NDP == nil || !label.MatchString(p.Node) ||

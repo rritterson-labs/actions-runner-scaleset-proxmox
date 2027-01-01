@@ -1860,7 +1860,7 @@ func (c *Config) validateRunnerGeneration() error {
 	}
 	switch c.Proxmox.RunnerIsolation {
 	case "isolated":
-		return errors.New("isolated workers require an independent fenced authority and assignment guard; no production adapter installed")
+		return errors.New("isolated workers require an approved fixed controller build and assignment policy; live transports disabled")
 	case "":
 		if !c.Proxmox.Firewall.Enabled {
 			return errors.New("runner_generation requires the Proxmox firewall unless runner_isolation is explicitly external")

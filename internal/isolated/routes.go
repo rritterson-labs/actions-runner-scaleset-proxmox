@@ -20,7 +20,7 @@ type route struct {
 var connected = regexp.MustCompile(`^link#[1-9][0-9]*$`)
 var errRoutes = errors.New("unverified connected IPv6 route")
 
-// ReadPrefix requires a separate, fresh advertisement observation. A routing
+// ReadPrefix requires a fresh advertisement observation. A routing
 // table alone cannot certify the age or revision of a router advertisement.
 func ReadPrefix(ctx context.Context, origin, iface, key, secret string, ad Prefix, ttl time.Duration) (Prefix, error) {
 	u, err := url.Parse(origin)

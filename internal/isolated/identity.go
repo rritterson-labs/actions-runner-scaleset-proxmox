@@ -1,5 +1,5 @@
 // Package isolated models admission for a disconnected single-use worker.
-// No production mutation authority is installed.
+// One trusted controller owns an in-memory registry. No live transport is linked.
 package isolated
 
 import (

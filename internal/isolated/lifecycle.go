@@ -3,13 +3,11 @@ package isolated
 import (
 	"context"
 	"errors"
-	"fmt"
 	"regexp"
 	"time"
 )
 
-// Port is the exact desired stopped configuration. VLAN membership and the
-// effective group revision require independent evidence in addition to this.
+// Port is normalized from Proxmox configuration readback.
 type Port struct {
 	Node, Pool, Attachment, Group, Policy, MAC, Device, Model, Input, Output, Set string
 	NICs, Tag                                                                     int
@@ -30,324 +28,262 @@ type Job struct {
 	Attempt                                 int
 }
 
-type Receipt struct {
-	Boot         string
-	Task         string
-	Registration int64
-	Expires      time.Time
+// The adapter accepts only controller-created bindings. No arbitrary URLs,
+// methods, file paths, shell commands or free-form Proxmox options.
+type workerClient interface {
+ inventory(context.Context)(Inventory,error)
+ prefix(context.Context)(Prefix,error)
+ vacant(context.Context,Binding)(bool,error)
+ cloneStopped(context.Context,Record)(string,error)
+ configureDisconnected(context.Context,Record,Profile)(string,error)
+ applyFirewall(context.Context,Record,Profile)(string,error)
+ inspect(context.Context,Binding)(Guest,error)
+ startDisconnected(context.Context,Binding)(string,error)
+ connect(context.Context,Binding)(string,error)
+ readiness(context.Context,Binding)(Readiness,error)
+ stopOwned(context.Context,Binding)(string,error)
+ removeOwned(context.Context,Binding)(string,error)
+ await(context.Context,Binding,string)error
+ absent(context.Context,Record)(bool,error)
 }
 
-// Each authority MUST atomically enforce the fence at the mutation, including
-// delayed execution. Minted bytes stay in a volatile broker, never in Receipt.
-type Authority interface {
-	Vacant(context.Context, Binding) bool
-	Execute(context.Context, Record, string) (Receipt, error)
-	Await(context.Context, Binding, string) error
-	Observe(context.Context, Record) (Evidence, error)
-	// Fence isolates and stops only the proven generation. It must remain
-	// effective through cleanup and final release, even if this client dies.
-	Fence(context.Context, Record) error
-	Cleanup(context.Context, Record, string) (Receipt, error)
-	Absent(context.Context, Record) (Absence, error)
+// A test seam only. No constructor enables registration. Minted bytes stay
+// in memory and can only be delivered to this generation's protected inbox.
+type jobClient interface {
+ eligible(context.Context,Job)bool
+ mint(context.Context,Binding)(int64,time.Time,[]byte,error)
+ deliverOnce(context.Context,Binding,[]byte)error
+ assigned(context.Context,Job,int64)bool
+ revoke(context.Context,Binding,int64)error
 }
 
-type Absence struct {
-	VM, Disks, Seeds, Ports, Firewall, Conntrack, Gateway, Neighbors, Tasks, Expiry, Registration, Local, Independent bool
+var revision=regexp.MustCompile("^[a-f0-9]{40}$")
+
+func (j Job) valid()bool {
+ return j.Repository!="" && j.Workflow!="" && j.Run>0 && j.JobID>0 && j.Attempt==1 && revision.MatchString(j.SHA) && digest.MatchString(j.InputsDigest)
 }
 
-func (a Absence) Complete() bool {
-	return a.VM && a.Disks && a.Seeds && a.Ports && a.Firewall && a.Conntrack && a.Gateway &&
-		a.Neighbors && a.Tasks && a.Expiry && a.Registration && a.Local && a.Independent
+// All identity fields come from trusted provisioning inventory, never QGA.
+type Guest struct {
+ ID, Template int
+ Node, Pool, Generation, Image, SeedRef string
+ PrivateVolumes, Stopped, EmptyFirewall, SeedsMatch bool
+ Port Port
 }
 
-type Evidence struct {
-	Boot                                                                                  string
-	Readiness                                                                             Readiness
-	Binding                                                                               Binding
-	Prefix                                                                                Prefix
-	Port                                                                                  Port
-	ValidUntil                                                                            time.Time
-	Independent, Stopped, ExpiryArmed, FirstPacket, Continuous, Effective, Gateway, Peers bool
-	ImageReady, LiveEgress, Restricted, Eligible, AssignmentVerified                      bool
-	Job                                                                                   Job
+func (w *worker) owns(g Guest)bool {
+ b:=w.r.Binding
+ return g.ID==b.ID && g.Node==b.Node && g.Pool==w.placement.Profile.Pool &&
+  g.Generation!="" && g.Generation==b.Generation && g.Template==w.r.Template && g.Image==b.Image && g.PrivateVolumes
 }
 
-type Engine struct {
-	Journal   Journal
-	Profile   Profile
-	Authority Authority
-	TTL       time.Duration
-	Now       func() time.Time
+func (c *Controller) check(ctx context.Context,w *worker,stopped,connected bool)error {
+ b:=w.r.Binding
+ p:=w.placement.Profile
+ if !w.placement.Qualified || p.hash()!=b.ProfileHash {return ErrBlocked}
+ g,err:=c.client.inspect(ctx,b)
+ want:=b.Port(p)
+ want.Connected=connected
+ if err!=nil || !w.owns(g) || g.Stopped!=stopped || g.Port!=want || !g.SeedsMatch || g.SeedRef!=w.r.SeedRef {return errors.New("worker configuration mismatch")}
+ return c.valid(ctx,w)
 }
 
-var sha = regexp.MustCompile(`^[a-f0-9]{40}$`)
-
-func (e Engine) Reserve(ctx context.Context, id int, prefix Prefix, job Job) (Record, error) {
-	if e.Authority == nil || e.Now == nil || e.TTL <= 0 {
-		return Record{}, ErrBlocked
-	}
-	b, err := NewBinding(e.Profile, id, prefix, e.Now(), e.TTL)
-	if err != nil {
-		return Record{}, err
-	}
-	live := job != (Job{})
-	if !e.Profile.Egress.valid(live) {
-		return Record{}, ErrBlocked
-	}
-	if live && (job.Repository == "" || job.Workflow == "" || !sha.MatchString(job.SHA) ||
-		job.Attempt != 1 || job.JobID <= 0 || job.Run <= 0 || !digest.MatchString(job.InputsDigest)) {
-		return Record{}, ErrBlocked
-	}
-	if !e.Authority.Vacant(ctx, b) {
-		return Record{}, ErrBlocked
-	}
-	r := Record{Binding: b, Prefix: prefix, Stage: "reserved", Live: live, Job: job, Events: []string{"reserved"}}
-	return r, e.Journal.reserve(r)
+func (c *Controller) valid(ctx context.Context,w *worker)error {
+ p,err:=c.client.prefix(ctx)
+ if err!=nil || !c.current(p) || p.Observed.Before(w.r.Prefix.Observed) || p.Revision!=w.r.Binding.Revision {return errors.New("prefix stale or changed")}
+ if ctx.Err()!=nil || w.ctx.Err()!=nil || !c.now().Before(w.r.Expires) {return ErrBlocked}
+ if w.r.Live && (c.jobs==nil || !c.jobs.eligible(ctx,w.r.Job)){return errors.New("assignment not authorized")}
+ return nil
 }
 
-func (e Engine) verify(ctx context.Context, r Record, phase string) error {
-	if r.Binding.ProfileHash == "" || e.Profile.hash() != r.Binding.ProfileHash {
-		return errors.New("profile drift")
-	}
-	v, err := e.Authority.Observe(ctx, r)
-	now := e.Now()
-	if err != nil || !v.Independent || v.Binding != r.Binding ||
-		!now.Before(v.ValidUntil) || !v.Prefix.Valid(now, e.TTL) ||
-		v.Prefix.Network != r.Prefix.Network || v.Prefix.Revision != r.Binding.Revision ||
-		v.Prefix.Observed.Before(r.Prefix.Observed) {
-		return errors.New("authority or prefix stale")
-	}
-	if r.Live && (!v.LiveEgress || !v.Restricted || !v.Eligible || v.Job != r.Job) {
-		return errors.New("assignment scope not proven")
-	}
-	if phase == "clone-disconnected" {
-		return nil
-	}
-	if phase == "configure" {
-		if !v.Stopped || v.Port.Connected || v.Port.NICs != 1 || v.Port.HA || v.Port.OnBoot || v.Port.Trunk {
-			return ErrBlocked
-		}
-		return nil
-	}
-	want := r.Binding.Port(e.Profile)
-	want.Connected = phase == "ready" || phase == "mint" || phase == "deliver" || phase == "audit" || phase == "monitor"
-	if v.Port != want {
-		return errors.New("attachment or source binding mismatch")
-	}
-	if phase == "arm-expiry" || phase == "boot-disconnected" {
-		if !v.Stopped || phase == "boot-disconnected" && !v.ExpiryArmed {
-			return ErrBlocked
-		}
-		return nil
-	}
-	if !v.ExpiryArmed || !v.FirstPacket || !v.Continuous || !v.Effective || !v.Gateway || !v.Peers {
-		return errors.New("network enforcement unproven")
-	}
-	if phase == "connect" {
-		return nil
-	}
-	if phase == "ready" && !now.Before(r.Deadline) {
-		return errors.New("readiness expired")
-	}
-	if phase == "ready" {
-		return nil
-	}
-	if !v.ImageReady || r.Boot == "" || r.Boot != v.Boot {
-		return errors.New("image not ready")
-	}
-	if phase == "mint" || phase == "deliver" || phase == "monitor" && !r.Live {
-		if err := v.Readiness.Check(r.Binding, r.Boot); err != nil {
-			return err
-		}
-	}
-	if r.Live && (phase == "audit" || phase == "monitor") && !v.AssignmentVerified {
-		return ErrBlocked
-	}
-	if phase == "deliver" && (r.Registration <= 0 || !now.Before(r.Expires)) {
-		return ErrBlocked
-	}
-	return nil
+func (c *Controller) task(ctx context.Context,w *worker,call func()(string,error))error {
+ task,err:=call()
+ if task!="" {w.r.Tasks=append(w.r.Tasks,task)}
+ if err!=nil {return errors.New("operation outcome uncertain")}
+ if task!="" {return c.client.await(ctx,w.r.Binding,task)}
+ return nil
 }
 
-func (e Engine) step(ctx context.Context, r *Record, op string) error {
-	if !r.Deadline.IsZero() && (op == "connect" || op == "ready") {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.Deadline.Sub(e.Now()))
-		defer cancel()
-	}
-	if err := e.verify(ctx, *r, op); err != nil {
-		return err
-	}
-	if op == "configure" {
-		if _, _, err := r.Render(e.Profile); err != nil {
-			return err
-		}
-	}
-	intent := "intent:" + op
-	if op == "boot-disconnected" {
-		r.Deadline = e.Now().Add(90 * time.Second)
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 90*time.Second)
-		defer cancel()
-	}
-	if ctx.Err() != nil {
-		return ErrBlocked
-	}
-	if err := e.Journal.intent(*r, intent); err != nil {
-		return err
-	}
-	r.Stage = intent
-	out, err := e.Authority.Execute(ctx, *r, op)
-	if err != nil {
-		return fmt.Errorf("%s outcome uncertain", op)
-	}
-	if err = e.Journal.move(r.Binding, intent, "pending:"+op, out); err != nil {
-		return err
-	}
-	if out.Task != "" {
-		r.Tasks = append(r.Tasks, out.Task)
-		if err = e.Authority.Await(ctx, r.Binding, out.Task); err != nil {
-			return ErrBlocked
-		}
-	}
-	if op == "ready" {
-		r.Boot = out.Boot
-	}
-	if op == "mint" {
-		if out.Registration <= 0 || !e.Now().Before(out.Expires) {
-			return ErrBlocked
-		}
-		r.Registration, r.Expires = out.Registration, out.Expires
-	}
-	if err = e.Journal.move(r.Binding, "pending:"+op, op, Receipt{}); err != nil {
-		return err
-	}
-	r.Stage = op
-	return nil
+func (c *Controller) runPermit(w *worker)bool {
+ c.mu.Lock()
+ defer c.mu.Unlock()
+ running:=0
+ for _,other:=range c.slots {if other.running {running++}}
+ if !c.enabled || running>=c.limits.Running {return false}
+ w.running=true
+ return true
 }
 
-// Admit never resumes an interrupted generation. The caller supplies only
-// the expected fence, never a replacement job or mutable admission record.
-func (e Engine) Admit(ctx context.Context, b Binding) (err error) {
-	r, err := e.Journal.Load()
-	if err != nil || e.Authority == nil || r.Binding != b || r.Stage != "reserved" {
-		return ErrBlocked
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, e.Retire(context.WithoutCancel(ctx), b))
-		}
-	}()
-	for _, op := range []string{"clone-disconnected", "configure", "arm-expiry", "boot-disconnected", "connect", "ready"} {
-		if err = e.step(ctx, &r, op); err != nil {
-			return err
-		}
-	}
-	if !e.Now().Before(r.Deadline) {
-		return errors.New("readiness expired")
-	}
-	if !r.Live {
-		return e.verify(ctx, r, "monitor")
-	}
-	for _, op := range []string{"mint", "deliver", "audit"} {
-		if err = e.step(ctx, &r, op); err != nil {
-			return err
-		}
-	}
-	return e.verify(ctx, r, "monitor")
+// The gate covers submission only. Awaiting a remote task never blocks a
+// drain from canceling a pending boot.
+func (c *Controller) submit(ctx context.Context,w *worker,fn func()(string,error))(string,error) {
+ c.gate.RLock()
+ defer c.gate.RUnlock()
+ if w.ctx.Err()!=nil || ctx.Err()!=nil {return "",ErrBlocked}
+ return fn()
 }
 
-func (e Engine) Monitor(ctx context.Context, b Binding) error {
-	r, err := e.Journal.Load()
-	if err != nil || r.Binding != b || e.Authority == nil {
-		return ErrBlocked
-	}
-	if r.Stage != "audit" && (r.Live || r.Stage != "ready") {
-		return ErrBlocked
-	}
-	if err = e.verify(ctx, r, "monitor"); err != nil {
-		return errors.Join(err, e.Retire(context.WithoutCancel(ctx), b))
-	}
-	return nil
+func (c *Controller) Admit(ctx context.Context,b Binding)error {
+ w:=c.lookup(b)
+ if w==nil{return ErrBlocked}
+ w.mu.Lock()
+ defer w.mu.Unlock()
+ if w.r.Stage!="reserved" {return ErrBlocked}
+ run,cancel:=context.WithTimeout(ctx,w.r.Expires.Sub(c.now()))
+ defer cancel()
+ stop:=context.AfterFunc(w.ctx,cancel)
+ defer stop()
+ if err:=c.provision(run,w);err!=nil {
+  return errors.Join(err,c.cleanupLocked(w))
+ }
+ return nil
 }
 
-// Retire also handles restart. Cleanup actions are reconciliation requests,
-// never unconditional retries. Any uncertainty keeps both reservations.
-func (e Engine) Retire(ctx context.Context, b Binding) error {
-	r, err := e.Journal.Load()
-	if err != nil || r.Binding != b || r.Stage == "released" || r.Stage == "" || e.Authority == nil {
-		return ErrBlocked
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-	defer cancel()
-	if err = e.Journal.move(b, r.Stage, "terminating", Receipt{}); err != nil {
-		return err
-	}
-	if err = e.Authority.Fence(ctx, r); err != nil {
-		return errors.Join(ErrBlocked, e.Journal.move(b, "terminating", "quarantined", Receipt{}))
-	}
-	state := "terminating"
-	// Fence has already isolated and stopped the guest. Keep local cleanup
-	// independent of GitHub availability. The external fence survives release.
-	ok := true
-	for _, op := range []string{"request-revoke", "drain", "remove-owned", "reconcile-registration"} {
-		if err = e.Journal.move(b, state, "cleanup:"+op, Receipt{}); err != nil {
-			return err
-		}
-		out, callErr := e.Authority.Cleanup(ctx, r, op)
-		state = "checked:" + op
-		if err = e.Journal.move(b, "cleanup:"+op, state, out); err != nil {
-			return err
-		}
-		if callErr != nil {
-			ok = false
-			if op == "request-revoke" {
-				continue
-			}
-			break
-		}
-		if out.Task != "" {
-			r.Tasks = append(r.Tasks, out.Task)
-			// The broker queues revocation locally. Its remote completion
-			// belongs to reconciliation after local cleanup.
-			if op == "request-revoke" {
-				continue
-			}
-			if e.Authority.Await(ctx, b, out.Task) != nil {
-				ok = false
-				break
-			}
-		}
-	}
-	absent, err := e.Authority.Absent(ctx, r)
-	if !ok || err != nil || !absent.Complete() {
-		return errors.Join(ErrBlocked, e.Journal.move(b, state, "quarantined", Receipt{}))
-	}
-	return e.Journal.move(b, state, "released", Receipt{})
+func (c *Controller) provision(ctx context.Context,w *worker)error {
+ r:=&w.r
+ b,p:=r.Binding,w.placement.Profile
+ if err:=c.valid(ctx,w);err!=nil{return err}
+ if !c.runPermit(w) {return ErrCapacity}
+ free,err:=c.client.vacant(ctx,b)
+ if err!=nil || !free{return ErrBlocked}
+ r.Stage="cloning"
+ if err=c.task(ctx,w,func()(string,error){
+  return c.submit(ctx,w,func()(string,error){return c.client.cloneStopped(ctx,*r)})
+ });err!=nil{return err}
+ g,err:=c.client.inspect(ctx,b)
+ if err!=nil || !w.owns(g) || !g.Stopped || g.Port.NICs!=1 || g.Port.Connected || g.Port.HA || g.Port.OnBoot || g.Port.Trunk || !g.EmptyFirewall {return ErrBlocked}
+ r.Stage="preparing"
+ if err=c.task(ctx,w,func()(string,error){return c.client.configureDisconnected(ctx,*r,p)});err!=nil{return err}
+ g,err=c.client.inspect(ctx,b)
+ if err!=nil || !w.owns(g) || g.Port.Connected || !g.Stopped || g.Port.MAC!=b.MAC || !g.EmptyFirewall {return ErrBlocked}
+ if err=c.task(ctx,w,func()(string,error){return c.client.applyFirewall(ctx,*r,p)});err!=nil{return err}
+ if err=c.check(ctx,w,true,false);err!=nil{return err}
+ r.Stage="booting"
+ r.Deadline=c.now().Add(90*time.Second)
+ boot,cancel:=context.WithTimeout(ctx,90*time.Second)
+ defer cancel()
+ if err=c.task(boot,w,func()(string,error){
+  return c.submit(boot,w,func()(string,error){return c.client.startDisconnected(boot,b)})
+ });err!=nil{return err}
+ if err=c.check(boot,w,false,false);err!=nil{return err}
+ if err=c.task(boot,w,func()(string,error){
+  return c.submit(boot,w,func()(string,error){return c.client.connect(boot,b)})
+ });err!=nil{return err}
+ if err=c.check(boot,w,false,true);err!=nil{return err}
+ q,err:=c.client.readiness(boot,b)
+ if err!=nil || !c.now().Before(r.Deadline) || boot.Err()!=nil {return errors.New("readiness failed or expired")}
+ r.Boot=q.Boot
+ if err=q.Check(b,r.Boot);err!=nil{return err}
+ if err=c.check(ctx,w,false,true);err!=nil{return err}
+ if r.Live {
+  if err=c.register(ctx,w);err!=nil{return err}
+ }
+ r.Stage="running"
+ return nil
 }
 
-// Supervise polls a single admitted generation. A closed event source, job
-// completion, cancellation or any invalidation ends this lease permanently.
-// Independent expiry must still operate while this process is unavailable.
-func (e Engine) Supervise(ctx context.Context, b Binding, invalidated <-chan struct{}, interval time.Duration) error {
-	if interval <= 0 || interval >= e.TTL || invalidated == nil {
-		return errors.Join(ErrBlocked, e.Retire(ctx, b))
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		check, cancel := context.WithTimeout(ctx, interval)
-		err := e.Monitor(check, b)
-		cancel()
-		if err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return errors.Join(ctx.Err(), e.Retire(ctx, b))
-		case <-invalidated:
-			return e.Retire(ctx, b)
-		case <-ticker.C:
-		}
-	}
+func (c *Controller) register(ctx context.Context,w *worker)error {
+ r:=&w.r
+ b:=r.Binding
+ r.Stage="minting"
+ id,expiry,data,err:=c.jobs.mint(ctx,b)
+ defer clear(data)
+ r.Registration=id
+ if err!=nil || id<=0 || len(data)==0 || !c.now().Before(expiry){return ErrBlocked}
+ q,err:=c.client.readiness(ctx,b)
+ if err!=nil || q.Check(b,r.Boot)!=nil || c.check(ctx,w,false,true)!=nil || !c.now().Before(expiry) {return ErrBlocked}
+ r.Stage="delivering"
+ if err=c.jobs.deliverOnce(ctx,b,data);err!=nil{return errors.New("delivery uncertain")}
+ if !c.jobs.assigned(ctx,r.Job,id) || c.valid(ctx,w)!=nil {return ErrBlocked}
+ return nil
+}
+
+func (c *Controller) Retire(ctx context.Context,b Binding)error {
+ w:=c.lookup(b)
+ if w==nil{return ErrBlocked}
+ w.cancel()
+ w.mu.Lock()
+ defer w.mu.Unlock()
+ if w.r.Stage=="released" {return nil}
+ if w.r.Stage=="quarantined" {return ErrBlocked}
+ return c.cleanupLocked(w)
+}
+
+func (c *Controller) cleanupLocked(w *worker)error {
+ w.cancel()
+ c.cleanup<-struct{}{}
+ defer func(){<-c.cleanup}()
+ r:=&w.r
+ b:=r.Binding
+ ctx,cancel:=context.WithTimeout(context.Background(),2*time.Minute)
+ defer cancel()
+ ok:=r.Stage=="reserved"
+ if !ok {
+  r.Stage="terminating"
+  ok=c.remove(ctx,w)
+ }
+ c.mu.Lock()
+ defer c.mu.Unlock()
+ if !ok {
+  r.Stage="quarantined"
+  w.quarantined=true
+  return errors.New("manual reconciliation required")
+ }
+ r.Stage="released"
+ delete(c.slots,b.ID)
+ return nil
+}
+
+func (c *Controller) remove(ctx context.Context,w *worker)bool {
+ r:=&w.r
+ b:=r.Binding
+ g,err:=c.client.inspect(ctx,b)
+ if err!=nil || !w.owns(g) {return false}
+ if !g.Stopped {
+  if c.task(ctx,w,func()(string,error){return c.client.stopOwned(ctx,b)})!=nil{return false}
+ }
+ // Revoke in parallel. Local stop and deletion never wait on GitHub.
+ revoked:=make(chan bool,1)
+ if r.Live {
+  go func(id int64){revoked<-c.jobs.revoke(ctx,b,id)==nil}(r.Registration)
+ }else{revoked<-true}
+ for _,task:=range r.Tasks {
+  if c.client.await(ctx,b,task)!=nil{return false}
+ }
+ g,err=c.client.inspect(ctx,b)
+ if err!=nil || !w.owns(g) || !g.Stopped {return false}
+ if c.task(ctx,w,func()(string,error){return c.client.removeOwned(ctx,b)})!=nil{return false}
+ absent,err:=c.client.absent(ctx,*r)
+ if err!=nil || !absent {return false}
+ select {
+ case ok:=<-revoked:return ok
+ case <-ctx.Done():return false
+ }
+}
+
+// Run owns the generation until completion, cancellation or deadline.
+func (c *Controller) Run(ctx context.Context,b Binding,done <-chan struct{},interval time.Duration) error {
+ if done==nil || interval<=0 || interval>=c.limits.PrefixTTL {return ErrBlocked}
+ if err:=c.Admit(ctx,b);err!=nil{return err}
+ w:=c.lookup(b)
+ if w==nil{return ErrBlocked}
+ timer:=time.NewTimer(w.r.Expires.Sub(c.now()))
+ defer timer.Stop()
+ ticker:=time.NewTicker(interval)
+ defer ticker.Stop()
+ for {
+  select {
+  case <-timer.C:return errors.Join(context.DeadlineExceeded,c.Retire(ctx,b))
+  case <-ctx.Done():return errors.Join(ctx.Err(),c.Retire(ctx,b))
+  case <-w.ctx.Done():return ErrBlocked
+  case <-done:return c.Retire(ctx,b)
+  case <-ticker.C:
+   check,cancel:=context.WithTimeout(ctx,interval)
+   w.mu.Lock()
+   err:=c.check(check,w,false,true)
+   w.mu.Unlock()
+   cancel()
+   if err!=nil{return errors.Join(err,c.Retire(ctx,b))}
+  }
+ }
 }
