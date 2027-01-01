@@ -176,13 +176,16 @@ func TestOwnership(t *testing.T) {
 }
 
 func TestFailure(t *testing.T) {
-	for _, fault := range []string{"connected-template", "clone", "pending:clone", "connect", "rollover", "timeout", "address", "mint", "reboot", "delivery", "broadened", "scope", "assignment", "ambiguous", "prefix-at-delivery", "github"} {
+	for _, fault := range []string{"connected-template", "clone", "pending:clone", "connect", "rollover", "timeout", "address", "mint", "reboot", "delivery", "broadened", "scope", "assignment", "ambiguous", "prefix-at-delivery", "slow", "github"} {
 		t.Run(fault, func(t *testing.T) {
 			c, f, j := fixture(t, 1, true)
 			r, err := c.Reserve(t.Context(), j)
 			must(t, err)
 			f.fail = fault
 			err = c.admit(t.Context(), r.Binding)
+			if (fault == "prefix-at-delivery" || fault == "slow" || fault == "broadened") && f.deliveries != 0 {
+				t.Fatal("delivered after invalidation")
+			}
 			if fault == "github" {
 				must(t, err)
 				err = c.Retire(t.Context(), r.Binding)
@@ -288,11 +291,11 @@ func TestAdmission(t *testing.T) {
 		"VM firewall":  func(v *Guest) { v.Port.Firewall = false },
 		"NIC firewall": func(v *Guest) { v.Port.NICFirewall = false },
 		"tag":          func(v *Guest) { v.Port.Tag++ },
- "raw": func(v *Guest){ v.Port.VNet="vmbr9" },
- "zone": func(v *Guest){ v.Port.Network.VLANZone=false },
- "inactive": func(v *Guest){ v.Port.Network.Active=false },
- "awareness": func(v *Guest){ v.Port.Network.GuestVLANAware=true },
- "isolation": func(v *Guest){ v.Port.Network.IsolatedPorts=false },
+		"raw":          func(v *Guest) { v.Port.VNet = "vmbr9" },
+		"zone":         func(v *Guest) { v.Port.Network.VLANZone = false },
+		"inactive":     func(v *Guest) { v.Port.Network.Active = false },
+		"awareness":    func(v *Guest) { v.Port.Network.GuestVLANAware = true },
+		"isolation":    func(v *Guest) { v.Port.Network.IsolatedPorts = false },
 		"second NIC":   func(v *Guest) { v.Port.NICs++ },
 		"source":       func(v *Guest) { v.Port.Sources[1] = "2001:db8::/64" },
 		"group":        func(v *Guest) { v.Port.Group = "" },

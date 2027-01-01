@@ -46,8 +46,8 @@ type Record struct {
 	Created, Deadline, Expires time.Time
 	Stage, SeedRef, Boot       string
 	Tasks                      []string
-	Class WorkflowClass
-	Assignment Assignment
+	Class                      WorkflowClass
+	Assignment                 Assignment
 	Live                       bool
 	Registration               int64
 }

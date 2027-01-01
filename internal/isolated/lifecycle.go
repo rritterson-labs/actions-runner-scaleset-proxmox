@@ -9,12 +9,12 @@ import (
 
 // Port is normalized from Proxmox configuration readback.
 type Port struct {
- Network VNetState
+	Network                                                                 VNetState
 	Node, Pool, VNet, Group, Policy, MAC, Device, Model, Input, Output, Set string
-	NICs, Tag                                                                     int
-	Firewall, NICFirewall, MACFilter, IPFilter, NDP                               bool
-	DHCP, RA, Trunk, HA, OnBoot, Connected                                        bool
-	Sources                                                                       [3]string
+	NICs, Tag                                                               int
+	Firewall, NICFirewall, MACFilter, IPFilter, NDP                         bool
+	DHCP, RA, Trunk, HA, OnBoot, Connected                                  bool
+	Sources                                                                 [3]string
 }
 
 func (b Binding) Port(p Profile) Port {
@@ -22,7 +22,6 @@ func (b Binding) Port(p Profile) Port {
 		MAC: b.MAC, Device: "net0", Model: "virtio", Input: "DROP", Output: "DROP", Set: "ipfilter-net0",
 		NICs: 1, Firewall: true, NICFirewall: true, MACFilter: true, IPFilter: true, NDP: *p.NDP, Sources: b.Sources()}
 }
-
 
 // The adapter accepts only controller-created bindings. No arbitrary URLs,
 // methods, file paths, shell commands or free-form Proxmox options.
@@ -57,10 +56,9 @@ type jobClient interface {
 
 var revision = regexp.MustCompile("^[a-f0-9]{40}$")
 
-
 // TemplateState comes from the node, config and approved image manifest.
 type TemplateState struct {
- Network VNetState
+	Network                                      VNetState
 	ID                                           int
 	Node, Image, Model, Bridge                   string
 	NICs, Tag                                    int
@@ -117,9 +115,22 @@ func (c *Controller) valid(ctx context.Context, w *worker) error {
 	if ctx.Err() != nil || w.ctx.Err() != nil || !c.now().Before(w.r.Expires) {
 		return ErrBlocked
 	}
-	if w.r.Live && !c.eligible(ctx, w.r.Class) {
-		return errors.New("assignment not authorized")
+	if w.r.Live {
+		if !c.eligible(ctx, w.r.Class) {
+			return errors.New("workflow class not authorized")
+		}
+		if w.r.Stage == "running" {
+			actual, err := c.jobs.assignments(ctx, w.r.Registration)
+			if err != nil || len(actual) != 1 || actual[0] != w.r.Assignment {
+				return errors.New("assignment audit changed")
+			}
+		}
 	}
+	now := c.now()
+	if ctx.Err() != nil || w.ctx.Err() != nil || !now.Before(w.r.Expires) || !p.Valid(now, c.limits.PrefixTTL) {
+		return ErrBlocked
+	}
+	w.r.Prefix = p
 	return nil
 }
 

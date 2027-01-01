@@ -22,15 +22,15 @@ var label = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$`)
 var digest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type Profile struct {
- Platform Platform
-	Egress                                            Egress
-	Node, Pool, VNet, Interface, Group, Storage string
-	Subnet                                            netip.Prefix
-	Gateway                                           netip.Addr
+	Platform                                     Platform
+	Egress                                       Egress
+	Node, Pool, VNet, Interface, Group, Storage  string
+	Subnet                                       netip.Prefix
+	Gateway                                      netip.Addr
 	FirstID, LastID, Offset, FirstHost, LastHost int
-	DNS, NTP                                          []netip.Addr
-	Policy, Image                                     string
-	NDP                                               *bool
+	DNS, NTP                                     []netip.Addr
+	Policy, Image                                string
+	NDP                                          *bool
 }
 
 func (p Profile) Address(id int) (netip.Addr, error) {

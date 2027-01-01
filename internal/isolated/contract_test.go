@@ -13,7 +13,7 @@ var ip = netip.MustParseAddr
 
 func profile() Profile {
 	ndp := true
-	return Profile{Platform: Platform{"linux","amd64"}, Egress: Egress{Lookup: "lookup.example", Proxy: "http://proxy.example:3128", Trust: strings.Repeat("d", 64), Checks: []string{"check.example"}}, Node: "node", Pool: "workers", VNet: "access", Group: "baseline", Storage: "seeds",
+	return Profile{Platform: Platform{"linux", "amd64"}, Egress: Egress{Lookup: "lookup.example", Proxy: "http://proxy.example:3128", Trust: strings.Repeat("d", 64), Checks: []string{"check.example"}}, Node: "node", Pool: "workers", VNet: "access", Group: "baseline", Storage: "seeds",
 		Interface: "r0", Subnet: netip.MustParsePrefix("192.0.2.0/24"), Gateway: ip("192.0.2.1"),
 		FirstID: 3010, LastID: 3019, FirstHost: 10, LastHost: 19, Offset: 3000,
 		DNS: []netip.Addr{ip("192.0.2.2"), ip("192.0.2.3")}, NTP: []netip.Addr{ip("192.0.2.4")},
@@ -147,68 +147,130 @@ func TestFixedPlan(t *testing.T) {
 }
 
 func TestDynamicRoute(t *testing.T) {
- f:=newFake()
- row:=`{"proto":"ipv6","destination":"2600:abcd:42::/64","gateway":"link#735","flags":"U","netif":"vlan0.123","intf_description":"ignored"}`
- for _,bad:=range []string{"2001:db8::/64","3fff:1::/64","fc00::/64","fe80::/64","2002::/64","2600:abcd:42::1/64","2600:abcd:42::/48"} {
- p:=f.route
- p.Network=netip.MustParsePrefix(bad)
- if p.Valid(f.now,time.Minute){ t.Fatal(bad) }
- }
- got,err:=selectPrefix([]byte("["+row+"]"),"vlan0.123",f.route,f.now,time.Minute)
- must(t,err)
- if got!=f.route {t.Fatal(got)}
- for _,other:=range []string{strings.Replace(row,"abcd","abce",1),strings.Replace(row,"link#735","link#111",1)} {
- if _,err:=selectPrefix([]byte("["+row+","+other+"]"),"vlan0.123",f.route,f.now,time.Minute);err==nil{ t.Fatal("ambiguous") }
- }
+	f := newFake()
+	row := `{"proto":"ipv6","destination":"2600:abcd:42::/64","gateway":"link#735","flags":"U","netif":"vlan0.123","intf_description":"ignored"}`
+	for _, bad := range []string{"2001:db8::/64", "3fff:1::/64", "fc00::/64", "fe80::/64", "2002::/64", "2600:abcd:42::1/64", "2600:abcd:42::/48"} {
+		p := f.route
+		p.Network = netip.MustParsePrefix(bad)
+		if p.Valid(f.now, time.Minute) {
+			t.Fatal(bad)
+		}
+	}
+	got, err := selectPrefix([]byte("["+row+"]"), "vlan0.123", f.route, f.now, time.Minute)
+	must(t, err)
+	if got != f.route {
+		t.Fatal(got)
+	}
+	for _, other := range []string{strings.Replace(row, "abcd", "abce", 1), strings.Replace(row, "link#735", "link#111", 1)} {
+		if _, err := selectPrefix([]byte("["+row+","+other+"]"), "vlan0.123", f.route, f.now, time.Minute); err == nil {
+			t.Fatal("ambiguous")
+		}
+	}
 }
 
 func TestVNetOnly(t *testing.T) {
- c,f,j:=fixture(t,1,false)
- r,err:=c.Reserve(t.Context(),j)
- must(t,err)
- n:=c.placements[0]
- plan,err:=planWorker(r,n)
- must(t,err)
- base:="virtio="+r.Binding.MAC+",bridge=access,firewall=1,link_down="
- if plan.configure.Fields["net0"]!=base+"1" || plan.connect.Fields["net0"]!=base+"0" || plan.disconnect.Fields["net0"]!=base+"1" { t.Fatal("unexpected NIC parameters") }
- for _,name:=range []string{"","vmbr9","access,tag=1","toolongname"} {
- bad:=n
- bad.Profile.VNet=name
- if _,err:=New(c.limits,[]Placement{bad},f);err==nil{t.Fatal(name)}
- }
- template,err:=f.template(t.Context(),n)
- must(t,err)
- template.Tag=123
- if n.accepts(template){ t.Fatal("tagged template") }
+	c, f, j := fixture(t, 1, false)
+	r, err := c.Reserve(t.Context(), j)
+	must(t, err)
+	n := c.placements[0]
+	plan, err := planWorker(r, n)
+	must(t, err)
+	base := "virtio=" + r.Binding.MAC + ",bridge=access,firewall=1,link_down="
+	if plan.configure.Fields["net0"] != base+"1" || plan.connect.Fields["net0"] != base+"0" || plan.disconnect.Fields["net0"] != base+"1" {
+		t.Fatal("unexpected NIC parameters")
+	}
+	for _, name := range []string{"", "vmbr9", "access,tag=1", "toolongname"} {
+		bad := n
+		bad.Profile.VNet = name
+		if _, err := New(c.limits, []Placement{bad}, f); err == nil {
+			t.Fatal(name)
+		}
+	}
+	template, err := f.template(t.Context(), n)
+	must(t, err)
+	template.Tag = 123
+	if n.accepts(template) {
+		t.Fatal("tagged template")
+	}
 }
 
 func TestInterchangeableWorkers(t *testing.T) {
- c,f,class:=fixture(t,2,true)
- for i:=1;i<=2;i++ {
- r,err:=c.Reserve(t.Context(),class)
- must(t,err)
- // The queue may change after reservation. Observe only the actual job.
- f.actual.Run+=10
- f.actual.JobID+=20
- f.actual.Attempt=i
- must(t,c.admit(t.Context(),r.Binding))
- if c.lookup(r.Binding).r.Assignment!=f.actual { t.Fatal("missing audit") }
- }
- if f.mints!=2 || f.deliveries!=2 {t.Fatal("incorrect registration count")}
- must(t,c.Drain(t.Context()))
+	c, f, class := fixture(t, 2, true)
+	for i := 1; i <= 2; i++ {
+		r, err := c.Reserve(t.Context(), class)
+		must(t, err)
+		// The queue may change after reservation. Observe only the actual job.
+		f.actual.Run += 10
+		f.actual.JobID += 20
+		f.actual.Attempt = i
+		must(t, c.admit(t.Context(), r.Binding))
+		if c.lookup(r.Binding).r.Assignment != f.actual {
+			t.Fatal("missing audit")
+		}
+	}
+	for _, w := range c.slots {
+		must(t, c.check(t.Context(), w, false, true))
+	}
+	if f.mints != 2 || f.deliveries != 2 {
+		t.Fatal("incorrect registration count")
+	}
+	must(t, c.Drain(t.Context()))
 }
 
 func TestAuditMismatch(t *testing.T) {
- for _,mutate:=range []func(*Assignment){
- func(a *Assignment){a.Class.SHA=strings.Repeat("9",40)},
- func(a *Assignment){a.Class.GroupID++},
- func(a *Assignment){a.JobID=0},
- func(a *Assignment){a.Attempt=0},
- }{
- c,f,j:=fixture(t,1,true)
- r,err:=c.Reserve(t.Context(),j)
- must(t,err)
- mutate(&f.actual)
- if c.admit(t.Context(),r.Binding)==nil || f.stops!=1 || f.deliveries!=1{ t.Fatal("audit failure not contained") }
- }
+	for _, mutate := range []func(*Assignment){
+		func(a *Assignment) { a.Class.SHA = strings.Repeat("9", 40) },
+		func(a *Assignment) { a.Class.GroupID++ },
+		func(a *Assignment) { a.JobID = 0 },
+		func(a *Assignment) { a.Attempt = 0 },
+	} {
+		c, f, j := fixture(t, 1, true)
+		r, err := c.Reserve(t.Context(), j)
+		must(t, err)
+		mutate(&f.actual)
+		if c.admit(t.Context(), r.Binding) == nil || f.stops != 1 || f.deliveries != 1 {
+			t.Fatal("audit failure not contained")
+		}
+	}
+}
+
+func TestPoolMonitoring(t *testing.T) {
+	for _, fault := range []string{"extra", "replaced", "scope", "expired"} {
+		t.Run(fault, func(t *testing.T) {
+			c, f, j := fixture(t, 1, true)
+			r, err := c.Reserve(t.Context(), j)
+			must(t, err)
+			must(t, c.admit(t.Context(), r.Binding))
+			w := c.lookup(r.Binding)
+			must(t, c.check(t.Context(), w, false, true))
+			switch fault {
+			case "extra":
+				f.fail = "ambiguous"
+			case "replaced":
+				a := f.audits[w.r.Registration]
+				a.JobID++
+				f.audits[w.r.Registration] = a
+			case "scope":
+				f.fail = "scope"
+			case "expired":
+				f.now = f.now.Add(c.limits.PrefixTTL)
+			}
+			if c.check(t.Context(), w, false, true) == nil {
+				t.Fatal("drift accepted")
+			}
+			must(t, c.Drain(t.Context()))
+		})
+	}
+}
+
+func TestRefreshBudget(t *testing.T) {
+	c, _, j := fixture(t, 1, false)
+	r, err := c.Reserve(t.Context(), j)
+	must(t, err)
+	done := make(chan struct{})
+	close(done)
+	if c.Run(t.Context(), r.Binding, done, 31*time.Second) == nil {
+		t.Fatal("slow refresh")
+	}
+	must(t, c.Run(t.Context(), r.Binding, done, 30*time.Second))
 }

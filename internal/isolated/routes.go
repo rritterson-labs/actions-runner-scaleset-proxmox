@@ -94,17 +94,21 @@ func selectPrefix(data []byte, iface string, ad Prefix, now time.Time, ttl time.
 // Restrict delegated unicast to 2000::/3 and exclude documentation,
 // protocol assignments, deprecated 6to4 and former 6bone space.
 var excluded = []netip.Prefix{
- netip.MustParsePrefix("2001::/23"),
- netip.MustParsePrefix("2001:db8::/32"),
- netip.MustParsePrefix("2002::/16"),
- netip.MustParsePrefix("3ffe::/16"),
- netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3ffe::/16"),
+	netip.MustParsePrefix("3fff::/20"),
 }
 
 func usableGlobal(a netip.Addr) bool {
- if !a.Is6() || a.As16()[0]>>5 != 1 { return false }
- for _, block := range excluded {
- if block.Contains(a) { return false }
- }
- return true
+	if !a.Is6() || a.As16()[0]>>5 != 1 {
+		return false
+	}
+	for _, block := range excluded {
+		if block.Contains(a) {
+			return false
+		}
+	}
+	return true
 }

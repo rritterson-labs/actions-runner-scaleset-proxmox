@@ -22,8 +22,9 @@ type fake struct {
 	starts, links, stops, deletes, mints, deliveries int
 	active, peak                                     int
 	faultID                                          int
-	authorized WorkflowClass
- actual Assignment
+	authorized                                       WorkflowClass
+	actual                                           Assignment
+	audits                                           map[int64]Assignment
 }
 
 func newFake() *fake {
@@ -36,13 +37,14 @@ func fixture(t *testing.T, n int, live bool) (*Controller, *fake, WorkflowClass)
 	p := profile()
 	var j WorkflowClass
 	if live {
-		j = WorkflowClass{p.Platform,"sample/repo", "smoke.yaml", strings.Repeat("f", 40), strings.Repeat("c", 64), 1, 2}
+		j = WorkflowClass{p.Platform, "sample/repo", "smoke.yaml", strings.Repeat("f", 40), strings.Repeat("c", 64), 1, 2}
 	} else {
 		p.Egress = Egress{Lookup: "lookup.example"}
 	}
 	f := newFake()
 	f.authorized = j
- f.actual = Assignment{Class:j,Run:12,JobID:23,Attempt:1}
+	f.audits = make(map[int64]Assignment)
+	f.actual = Assignment{Class: j, Run: 12, JobID: 23, Attempt: 1}
 	c, err := New(Limits{n, n, min(2, n), time.Hour, time.Minute}, []Placement{{p, 900, n, true}}, f)
 	must(t, err)
 	c.now = func() time.Time { return f.now }
@@ -83,7 +85,7 @@ func (f *fake) cloneStopped(_ context.Context, r Record, plan fixedPlan) (string
 	if _, used := f.guests[b.ID]; used {
 		return "", ErrBlocked
 	}
-	f.guests[b.ID] = Guest{ID: b.ID, Template: r.Template, Generation: b.Generation, Image: b.Image, Node: b.Node, Pool: "workers", Stopped: true, EmptyFirewall: true, PrivateVolumes: true, Port: Port{NICs:1,Device:"net0",Model:"virtio",NICFirewall:true,VNet:"access",Network:profile().network()}}
+	f.guests[b.ID] = Guest{ID: b.ID, Template: r.Template, Generation: b.Generation, Image: b.Image, Node: b.Node, Pool: "workers", Stopped: true, EmptyFirewall: true, PrivateVolumes: true, Port: Port{NICs: 1, Device: "net0", Model: "virtio", NICFirewall: true, VNet: "access", Network: profile().network()}}
 	if f.fail == "clone" {
 		return "", errors.New("lost clone response")
 	}
@@ -212,13 +214,16 @@ func (f *fake) absent(_ context.Context, r Record) (bool, error) {
 }
 func (f *fake) mint(_ context.Context, b Binding, j WorkflowClass) (int64, time.Time, []byte, error) {
 	f.mints++
- if f.fail=="prefix-at-delivery" { f.route.Revision="r2" }
+	if f.fail == "prefix-at-delivery" {
+		f.route.Revision = "r2"
+	}
 	if f.fail == "mint" {
 		return 0, time.Time{}, nil, ErrBlocked
 	}
-	f.actual.Runner=b.Runner
- f.actual.Registration=int64(b.ID)
- return f.actual.Registration, f.now.Add(time.Minute), []byte("inert"), nil
+	f.actual.Runner = b.Runner
+	f.actual.Registration = int64(b.ID)
+	f.audits[f.actual.Registration] = f.actual
+	return f.actual.Registration, f.now.Add(time.Minute), []byte("inert"), nil
 }
 func (f *fake) deliverOnce(context.Context, Binding, []byte) error {
 	f.deliveries++
@@ -237,7 +242,7 @@ func (f *fake) revoke(context.Context, Binding, int64) error {
 func (f *fake) template(_ context.Context, n Placement) (TemplateState, error) {
 	p := n.Profile
 	return TemplateState{
-		ID: n.Template, Node: p.Node, Image: p.Image, Model: "virtio", Bridge: p.VNet, Network:p.network(),
+		ID: n.Template, Node: p.Node, Image: p.Image, Model: "virtio", Bridge: p.VNet, Network: p.network(),
 		NICs: 1, Template: true, Stopped: true, Disconnected: f.fail != "connected-template",
 		NICFirewall: true, ShapeMatches: true, NoCloud: true, Agent: true,
 	}, nil
@@ -247,18 +252,29 @@ func (f *fake) quiescent(context.Context, Binding) (bool, error) {
 	return f.fail != "clone", nil
 }
 
-func (f *fake) eligibility(context.Context, Platform) (Eligibility,error) {
- j:=f.authorized
- e:=Eligibility{Complete:true, SelectedRepos:true, RestrictedWorkflows:true, Reviewed:true, Ephemeral:true,
- GroupID:j.GroupID, ScaleSetID:j.ScaleSetID, Platform:j.Platform, InputsDigest:j.InputsDigest,
- Repositories:[]string{j.Repository},Workflows:[]string{j.Repository+"/.github/workflows/"+j.Workflow+"@"+j.SHA}}
- if f.fail=="scope" && f.deliveries>0 { e.RestrictedWorkflows=false }
- if f.fail=="broadened" && f.mints>0 { e.Workflows=append(e.Workflows,"extra") }
- return e,nil
+func (f *fake) eligibility(context.Context, Platform) (Eligibility, error) {
+	j := f.authorized
+	if f.fail == "slow" && f.mints > 0 {
+		f.now = f.now.Add(time.Minute)
+	}
+	e := Eligibility{Complete: true, SelectedRepos: true, RestrictedWorkflows: true, Reviewed: true, Ephemeral: true,
+		GroupID: j.GroupID, ScaleSetID: j.ScaleSetID, Platform: j.Platform, InputsDigest: j.InputsDigest,
+		Repositories: []string{j.Repository}, Workflows: []string{j.Repository + "/.github/workflows/" + j.Workflow + "@" + j.SHA}}
+	if f.fail == "scope" && f.deliveries > 0 {
+		e.RestrictedWorkflows = false
+	}
+	if f.fail == "broadened" && f.mints > 0 {
+		e.Workflows = append(e.Workflows, "extra")
+	}
+	return e, nil
 }
 
-func (f *fake) assignments(context.Context,int64) ([]Assignment,error) {
- if f.fail=="assignment" { return nil,ErrBlocked }
- if f.fail=="ambiguous" { return []Assignment{f.actual,f.actual},nil }
- return []Assignment{f.actual},nil
+func (f *fake) assignments(_ context.Context, id int64) ([]Assignment, error) {
+	if f.fail == "assignment" {
+		return nil, ErrBlocked
+	}
+	if f.fail == "ambiguous" {
+		return []Assignment{f.actual, f.actual}, nil
+	}
+	return []Assignment{f.audits[id]}, nil
 }
