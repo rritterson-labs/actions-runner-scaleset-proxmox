@@ -17,7 +17,7 @@ jobs:
       - name: Pin the image consumer for the offline fixture
         run: |
           git init -q image
-          git -C image fetch --depth=1 --no-recurse-submodules https://github.com/rritterson-labs/proxmox-image-factory.git 31a4150efc9e75a39dfa0c17318eca9464aa8867
+          git -C image fetch --depth=1 --no-recurse-submodules https://github.com/rritterson-labs/proxmox-image-factory.git a84e108382b35edf24af49b05f7a047f02659fe0
           git -C image checkout FETCH_HEAD -- profiles/runner/ready.py tests/isolated-network.yaml
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:

@@ -2,8 +2,8 @@ package isolated
 
 import (
 	"net"
- "os"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -75,7 +75,7 @@ func TestRoutes(t *testing.T) {
 }
 
 func TestFirewallPlan(t *testing.T) {
-	e, _, j := fixture(t,1,false)
+	e, _, j := fixture(t, 1, false)
 	r, err := e.Reserve(t.Context(), j)
 	must(t, err)
 	if _, err = r.FirewallPlan(e.placements[0].Profile, true, true, false, r.Binding.Policy); err == nil {
@@ -106,13 +106,42 @@ func TestImageContract(t *testing.T) {
 		t.Skip("image consumer check not requested")
 	}
 	for _, mode := range []string{"inert", "live"} {
-		e, _, j := fixture(t,1,mode=="live")
+		e, _, j := fixture(t, 1, mode == "live")
 		r, err := e.Reserve(t.Context(), j)
 		must(t, err)
 		_, files, err := r.Render(e.placements[0].Profile)
 		must(t, err)
 		for _, kind := range []string{"user", "network", "meta"} {
 			must(t, os.WriteFile(dir+"/"+mode+"-"+kind+".yaml", []byte(files[r.Binding.Runner+"-"+kind+".yaml"]), 0600))
+		}
+	}
+}
+
+func TestFixedPlan(t *testing.T) {
+	c, _, job := fixture(t, 1, false)
+	r, err := c.Reserve(t.Context(), job)
+	must(t, err)
+	n := c.placements[0]
+	plan, err := planWorker(r, n)
+	must(t, err)
+	if plan.clone.Path != "/nodes/node/qemu/900/clone" || plan.clone.Fields["full"] != "0" ||
+		!strings.HasSuffix(plan.configure.Fields["net0"], "firewall=1,link_down=1") ||
+		plan.configure.Fields["net0"] != plan.disconnect.Fields["net0"] ||
+		!strings.HasSuffix(plan.connect.Fields["net0"], "firewall=1,link_down=0") ||
+		plan.destroy.Path != "/nodes/node/qemu/3010" || len(plan.destroy.Fields) != 0 {
+		t.Fatal("unexpected lifecycle operation")
+	}
+	for _, mutate := range []func(*Record){
+		func(r *Record) { r.Binding.MAC += ",trunks=10" },
+		func(r *Record) { r.Binding.Node = "../other" },
+		func(r *Record) { r.SeedRef += ",vendor=other" },
+		func(r *Record) { r.Template++ },
+		func(r *Record) { r.Binding.Runner = "../other" },
+	} {
+		corrupt := r
+		mutate(&corrupt)
+		if _, err = planWorker(corrupt, n); err == nil {
+			t.Fatal("unvalidated option")
 		}
 	}
 }

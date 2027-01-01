@@ -17,6 +17,7 @@ import (
 	"time"
 )
 
+var linkLocal = netip.MustParsePrefix("fe80::/64")
 var label = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$`)
 var digest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -118,7 +119,7 @@ func NewBinding(p Profile, id int, prefix Prefix, now time.Time, ttl time.Durati
 	if err != nil {
 		return Binding{}, err
 	}
-	local, err := EUI64(netip.MustParsePrefix("fe80::/64"), m)
+	local, err := EUI64(linkLocal, m)
 	return Binding{ProfileHash: p.hash(), ID: id, Generation: g, Instance: "iid-isolated-" + hex.EncodeToString(raw[22:]),
 		MAC: m.String(), Runner: fmt.Sprintf("worker-%d-%s", id, g), Node: p.Node,
 		Policy: p.Policy, Image: p.Image, Revision: prefix.Revision, V4: ip, Global: global, Local: local}, err
