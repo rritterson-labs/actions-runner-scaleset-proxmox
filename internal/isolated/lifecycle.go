@@ -308,6 +308,11 @@ func (e Engine) Retire(ctx context.Context, b Binding) error {
 		}
 		if out.Task != "" {
 			r.Tasks = append(r.Tasks, out.Task)
+			// The broker queues revocation locally. Its remote completion
+			// belongs to reconciliation after local cleanup.
+			if op == "request-revoke" {
+				continue
+			}
 			if e.Authority.Await(ctx, b, out.Task) != nil {
 				ok = false
 				break

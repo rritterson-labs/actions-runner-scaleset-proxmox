@@ -164,6 +164,15 @@ package_update: false
 package_upgrade: false
 package_reboot_if_required: false
 write_files:
+  - path: /etc/systemd/resolved.conf.d/99-worker.conf
+    permissions: '0644'
+    content: |
+      [Resolve]
+      DNS=
+      FallbackDNS=
+      Domains=
+      LLMNR=no
+      MulticastDNS=no
   - path: /etc/chrony/chrony.conf
     permissions: '0644'
     content: |
@@ -175,7 +184,7 @@ write_files:
 	for _, a := range p.NTP {
 		user += fmt.Sprintf("      server %s iburst minpoll 8 maxpoll 12\n", a)
 	}
-	user += "runcmd:\n  - [systemctl, restart, chrony.service]\n"
+	user += "runcmd:\n  - [systemctl, restart, systemd-resolved.service]\n  - [systemctl, restart, chrony.service]\n"
 	return "user=" + ref + "user.yaml,network=" + ref + "network.yaml,meta=" + ref + "meta.yaml", map[string]string{
 		prefix + "user.yaml": user, prefix + "network.yaml": network, prefix + "meta.yaml": "instance-id: " + b.Instance + "\n",
 	}

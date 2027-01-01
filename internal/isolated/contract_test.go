@@ -405,3 +405,35 @@ func TestInvalidate(t *testing.T) {
 		t.Fatal("generation survived invalidation")
 	}
 }
+
+func TestRefuseMissingAuthorityAndStaleEvidence(t *testing.T) {
+	e, f, j := fixture(t)
+	ctx := t.Context()
+	e.Authority = nil
+	if _, err := e.Reserve(ctx, 3010, f.prefix, j); err == nil {
+		t.Fatal("missing authority")
+	}
+	e.Authority = f
+	r, err := e.Reserve(ctx, 3010, f.prefix, j)
+	must(t, err)
+	f.change = func(_ Record, v *Evidence) { v.ValidUntil = f.now }
+	if e.Admit(ctx, r.Binding) == nil || len(f.calls) != 0 || !f.fenced {
+		t.Fatal("stale evidence")
+	}
+}
+
+func TestNoGitHubWaitBeforeLocalRemoval(t *testing.T) {
+	e, f, j := fixture(t)
+	r, err := e.Reserve(t.Context(), 3010, f.prefix, j)
+	must(t, err)
+	f.fail = "pending:request-revoke"
+	f.missing = "disk"
+	if e.Retire(t.Context(), r.Binding) == nil || !f.removed {
+		t.Fatal("local reconciliation must proceed while revocation is pending")
+	}
+	got, err := e.Journal.Load()
+	must(t, err)
+	if got.Stage != "quarantined" {
+		t.Fatal(got.Stage)
+	}
+}
