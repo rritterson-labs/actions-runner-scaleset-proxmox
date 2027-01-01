@@ -22,11 +22,12 @@ var label = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$`)
 var digest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type Profile struct {
+ Platform Platform
 	Egress                                            Egress
-	Node, Pool, Attachment, Interface, Group, Storage string
+	Node, Pool, VNet, Interface, Group, Storage string
 	Subnet                                            netip.Prefix
 	Gateway                                           netip.Addr
-	FirstID, LastID, Offset, FirstHost, LastHost, Tag int
+	FirstID, LastID, Offset, FirstHost, LastHost int
 	DNS, NTP                                          []netip.Addr
 	Policy, Image                                     string
 	NDP                                               *bool
@@ -68,7 +69,7 @@ type Prefix struct {
 
 func (p Prefix) Valid(now time.Time, ttl time.Duration) bool {
 	return p.Network.Bits() == 64 && p.Network == p.Network.Masked() &&
-		p.Network.Addr().Is6() && p.Network.Addr().As16()[0]>>5 == 1 &&
+		usableGlobal(p.Network.Addr()) &&
 		!p.Observed.IsZero() && !now.Before(p.Observed) && now.Sub(p.Observed) < ttl && p.Revision != ""
 }
 
@@ -91,11 +92,11 @@ type Binding struct {
 
 func NewBinding(p Profile, id int, prefix Prefix, now time.Time, ttl time.Duration) (Binding, error) {
 	ip, err := p.Address(id)
-	if err != nil || !prefix.Valid(now, ttl) || p.Tag < 1 || p.Tag > 4094 || p.NDP == nil ||
+	if err != nil || !prefix.Valid(now, ttl) || !validVNet(p.VNet) || p.NDP == nil ||
 		!digest.MatchString(p.Policy) || !digest.MatchString(p.Image) {
 		return Binding{}, errors.New("profile or prefix rejected")
 	}
-	for _, s := range []string{p.Node, p.Pool, p.Storage, p.Attachment, p.Group, p.Interface} {
+	for _, s := range []string{p.Node, p.Pool, p.Storage, p.VNet, p.Group, p.Interface} {
 		if !label.MatchString(s) {
 			return Binding{}, errors.New("invalid label")
 		}

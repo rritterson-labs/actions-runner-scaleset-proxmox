@@ -15,7 +15,7 @@ func provision(t *testing.T, c *Controller, n int) []Binding {
 	var wg sync.WaitGroup
 	for range n + 5 {
 		wg.Go(func() {
-			r, err := c.Reserve(t.Context(), Job{})
+			r, err := c.Reserve(t.Context(), WorkflowClass{})
 			if err == nil {
 				results <- r
 			} else if !errors.Is(err, ErrCapacity) {
@@ -57,7 +57,7 @@ func TestConcurrent(t *testing.T) {
 			if len(f.guests) != n || f.starts != n || f.links != n {
 				t.Fatal("wrong capacity")
 			}
-			if _, err := c.Reserve(t.Context(), Job{}); !errors.Is(err, ErrCapacity) {
+			if _, err := c.Reserve(t.Context(), WorkflowClass{}); !errors.Is(err, ErrCapacity) {
 				t.Fatal("overallocated")
 			}
 			old := workers[0]
@@ -67,7 +67,7 @@ func TestConcurrent(t *testing.T) {
 					t.Fatal("cross-worker mutation")
 				}
 			}
-			r, err := c.Reserve(t.Context(), Job{})
+			r, err := c.Reserve(t.Context(), WorkflowClass{})
 			must(t, err)
 			if r.Binding.ID != old.ID || r.Binding.MAC == old.MAC || r.Binding.Instance == old.Instance || c.Retire(t.Context(), old) == nil {
 				t.Fatal("unsafe reuse")
@@ -91,7 +91,7 @@ func TestReplacement(t *testing.T) {
 		t.Fatal("adopted prior controller inventory")
 	}
 	clear(f.guests) // administrator resolved the inventory
-	if _, err = replacement.Reserve(t.Context(), Job{}); err == nil {
+	if _, err = replacement.Reserve(t.Context(), WorkflowClass{}); err == nil {
 		t.Fatal("lost drain")
 	}
 	must(t, replacement.Release(t.Context()))
@@ -130,11 +130,11 @@ func TestQuarantine(t *testing.T) {
 	if c.Retire(t.Context(), bs[0]) == nil {
 		t.Fatal("unverified deletion")
 	}
-	if _, err := c.Reserve(t.Context(), Job{}); !errors.Is(err, ErrCapacity) {
+	if _, err := c.Reserve(t.Context(), WorkflowClass{}); !errors.Is(err, ErrCapacity) {
 		t.Fatal("lost quota")
 	}
 	must(t, c.Retire(t.Context(), bs[1]))
-	r, err := c.Reserve(t.Context(), Job{})
+	r, err := c.Reserve(t.Context(), WorkflowClass{})
 	must(t, err)
 	if r.Binding.ID == f.faultID {
 		t.Fatal("quarantined slot reused")
@@ -153,9 +153,9 @@ func TestDrainBeforeBootAndExhaustion(t *testing.T) {
 	for id := 3011; id < 3020; id++ {
 		f.occupied[id] = true
 	}
-	r, err := c.Reserve(t.Context(), Job{})
+	r, err := c.Reserve(t.Context(), WorkflowClass{})
 	must(t, err)
-	if _, err = c.Reserve(t.Context(), Job{}); !errors.Is(err, ErrCapacity) {
+	if _, err = c.Reserve(t.Context(), WorkflowClass{}); !errors.Is(err, ErrCapacity) {
 		t.Fatal("no eligible slot")
 	}
 	must(t, c.Drain(t.Context()))
@@ -176,7 +176,7 @@ func TestOwnership(t *testing.T) {
 }
 
 func TestFailure(t *testing.T) {
-	for _, fault := range []string{"connected-template", "clone", "pending:clone", "connect", "rollover", "timeout", "address", "mint", "reboot", "delivery", "queue", "scope", "assignment", "github"} {
+	for _, fault := range []string{"connected-template", "clone", "pending:clone", "connect", "rollover", "timeout", "address", "mint", "reboot", "delivery", "broadened", "scope", "assignment", "ambiguous", "prefix-at-delivery", "github"} {
 		t.Run(fault, func(t *testing.T) {
 			c, f, j := fixture(t, 1, true)
 			r, err := c.Reserve(t.Context(), j)
@@ -196,7 +196,7 @@ func TestFailure(t *testing.T) {
 			if fault == "github" && (f.stops != 1 || f.deletes != 1 || len(c.slots) != 1) {
 				t.Fatal("outage blocked local cleanup or released capacity")
 			}
-			if (fault == "queue" || fault == "reboot") && f.deliveries > 0 {
+			if (fault == "broadened" || fault == "reboot") && f.deliveries > 0 {
 				t.Fatal("stale delivery")
 			}
 			if fault == "rollover" && f.links > 0 {
@@ -218,7 +218,7 @@ func TestNormalRuntime(t *testing.T) {
 			done := make(chan struct{})
 			var wg sync.WaitGroup
 			for range 6 {
-				r, err := c.Reserve(ctx, Job{})
+				r, err := c.Reserve(ctx, WorkflowClass{})
 				must(t, err)
 				wg.Go(func() {
 					err := c.Run(ctx, r.Binding, done, 10*time.Millisecond)
@@ -288,6 +288,11 @@ func TestAdmission(t *testing.T) {
 		"VM firewall":  func(v *Guest) { v.Port.Firewall = false },
 		"NIC firewall": func(v *Guest) { v.Port.NICFirewall = false },
 		"tag":          func(v *Guest) { v.Port.Tag++ },
+ "raw": func(v *Guest){ v.Port.VNet="vmbr9" },
+ "zone": func(v *Guest){ v.Port.Network.VLANZone=false },
+ "inactive": func(v *Guest){ v.Port.Network.Active=false },
+ "awareness": func(v *Guest){ v.Port.Network.GuestVLANAware=true },
+ "isolation": func(v *Guest){ v.Port.Network.IsolatedPorts=false },
 		"second NIC":   func(v *Guest) { v.Port.NICs++ },
 		"source":       func(v *Guest) { v.Port.Sources[1] = "2001:db8::/64" },
 		"group":        func(v *Guest) { v.Port.Group = "" },
@@ -332,7 +337,7 @@ func TestDrainDuringClone(t *testing.T) {
 	c, f, _ := fixture(t, 1, false)
 	h := &heldClient{fake: f, entered: make(chan struct{}, 1)}
 	c.client = h
-	r, err := c.Reserve(t.Context(), Job{})
+	r, err := c.Reserve(t.Context(), WorkflowClass{})
 	must(t, err)
 	done := make(chan error, 1)
 	go func() { done <- c.admit(t.Context(), r.Binding) }()
@@ -352,9 +357,9 @@ func TestDrainDuringClone(t *testing.T) {
 func TestRunningBudget(t *testing.T) {
 	c, f, _ := fixture(t, 6, false)
 	c.limits.Running = 1
-	first, err := c.Reserve(t.Context(), Job{})
+	first, err := c.Reserve(t.Context(), WorkflowClass{})
 	must(t, err)
-	second, err := c.Reserve(t.Context(), Job{})
+	second, err := c.Reserve(t.Context(), WorkflowClass{})
 	must(t, err)
 	must(t, c.admit(t.Context(), first.Binding))
 	if !errors.Is(c.admit(t.Context(), second.Binding), ErrCapacity) || f.starts != 1 {
@@ -364,7 +369,7 @@ func TestRunningBudget(t *testing.T) {
 }
 
 func TestAssignmentScope(t *testing.T) {
-	for _, field := range []string{"repo", "workflow", "sha", "attempt", "inputs", "job", "disabled"} {
+	for _, field := range []string{"repo", "workflow", "sha", "os", "inputs", "arch", "disabled"} {
 		t.Run(field, func(t *testing.T) {
 			c, f, j := fixture(t, 1, true)
 			switch field {
@@ -374,12 +379,12 @@ func TestAssignmentScope(t *testing.T) {
 				j.Workflow = "other.yaml"
 			case "sha":
 				j.SHA = j.InputsDigest[:40]
-			case "attempt":
-				j.Attempt++
+			case "os":
+				j.Platform.OS = "other"
 			case "inputs":
 				j.InputsDigest = j.SHA + j.SHA[:24]
-			case "job":
-				j.JobID++
+			case "arch":
+				j.Platform.Arch = "arm64"
 			case "disabled":
 				c.jobs = nil
 			}
@@ -412,14 +417,14 @@ func (s *slowInventory) vacant(ctx context.Context, b Binding) (bool, error) {
 
 func TestRetireWhileInventoryBlocked(t *testing.T) {
 	c, f, _ := fixture(t, 2, false)
-	r, err := c.Reserve(t.Context(), Job{})
+	r, err := c.Reserve(t.Context(), WorkflowClass{})
 	must(t, err)
 	must(t, c.admit(t.Context(), r.Binding))
 	s := &slowInventory{f, make(chan struct{}), make(chan struct{})}
 	c.client = s
 	reserved := make(chan error, 1)
 	go func() {
-		_, err := c.Reserve(t.Context(), Job{})
+		_, err := c.Reserve(t.Context(), WorkflowClass{})
 		reserved <- err
 	}()
 	<-s.waiting

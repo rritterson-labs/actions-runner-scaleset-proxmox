@@ -53,13 +53,13 @@ func ReadPrefix(ctx context.Context, origin, iface, key, secret string, ad Prefi
 }
 
 func selectPrefix(data []byte, iface string, ad Prefix, now time.Time, ttl time.Duration) (Prefix, error) {
-	var table []route
-	if !ad.Valid(now, ttl) || json.Unmarshal(data, &table) != nil {
+	var table []*route
+	if !label.MatchString(iface) || !ad.Valid(now, ttl) || json.Unmarshal(data, &table) != nil {
 		return Prefix{}, errRoutes
 	}
 	count := 0
 	for _, r := range table {
-		if len(r.Children) != 0 {
+		if r == nil || len(r.Children) != 0 {
 			return Prefix{}, errRoutes
 		}
 		p, err := netip.ParsePrefix(r.Destination)
@@ -80,7 +80,7 @@ func selectPrefix(data []byte, iface string, ad Prefix, now time.Time, ttl time.
 			}
 			continue
 		}
-		if r.Proto != "inet6" || !connected.MatchString(r.Gateway) || r.Flags != "U" || ad.Network != p {
+		if r.Proto != "ipv6" || !connected.MatchString(r.Gateway) || r.Flags != "U" || ad.Network != p {
 			return Prefix{}, errRoutes
 		}
 		count++
@@ -89,4 +89,22 @@ func selectPrefix(data []byte, iface string, ad Prefix, now time.Time, ttl time.
 		return Prefix{}, errRoutes
 	}
 	return ad, nil
+}
+
+// Restrict delegated unicast to 2000::/3 and exclude documentation,
+// protocol assignments, deprecated 6to4 and former 6bone space.
+var excluded = []netip.Prefix{
+ netip.MustParsePrefix("2001::/23"),
+ netip.MustParsePrefix("2001:db8::/32"),
+ netip.MustParsePrefix("2002::/16"),
+ netip.MustParsePrefix("3ffe::/16"),
+ netip.MustParsePrefix("3fff::/20"),
+}
+
+func usableGlobal(a netip.Addr) bool {
+ if !a.Is6() || a.As16()[0]>>5 != 1 { return false }
+ for _, block := range excluded {
+ if block.Contains(a) { return false }
+ }
+ return true
 }

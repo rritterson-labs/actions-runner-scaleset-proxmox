@@ -20,9 +20,9 @@ func planWorker(r Record, n Placement) (fixedPlan, error) {
 	b, p := r.Binding, n.Profile
 	if !n.Qualified || n.Template != r.Template || r.Template < 100 || r.Template > 999999999 ||
 		r.Template >= p.FirstID && r.Template <= p.LastID || !label.MatchString(p.Pool) ||
-		!label.MatchString(p.Storage) || !label.MatchString(p.Attachment) || !label.MatchString(p.Node) ||
+		!label.MatchString(p.Storage) || !label.MatchString(p.VNet) || !label.MatchString(p.Node) ||
 		!generationID.MatchString(b.Generation) || b.Runner != fmt.Sprintf("worker-%d-%s", b.ID, b.Generation) ||
-		p.Tag < 1 || p.Tag > 4094 || b.ProfileHash != p.hash() {
+		!validVNet(p.VNet) || b.ProfileHash != p.hash() {
 		return fixedPlan{}, ErrBlocked
 	}
 	mac, err := net.ParseMAC(b.MAC)
@@ -44,7 +44,7 @@ func planWorker(r Record, n Placement) (fixedPlan, error) {
 	base := "/nodes/" + p.Node + "/qemu/"
 	id := strconv.Itoa(b.ID)
 	vm := base + id
-	nic := fmt.Sprintf("virtio=%s,bridge=%s,tag=%d,firewall=1", b.MAC, p.Attachment, p.Tag)
+	nic := fmt.Sprintf("virtio=%s,bridge=%s,firewall=1", b.MAC, p.VNet)
 	down := nic + ",link_down=1"
 	return fixedPlan{
 		clone: Change{"POST", base + strconv.Itoa(n.Template) + "/clone", map[string]string{

@@ -46,7 +46,8 @@ type Record struct {
 	Created, Deadline, Expires time.Time
 	Stage, SeedRef, Boot       string
 	Tasks                      []string
-	Job                        Job
+	Class WorkflowClass
+	Assignment Assignment
 	Live                       bool
 	Registration               int64
 }
@@ -84,7 +85,7 @@ func New(l Limits, nodes []Placement, client workerClient) (*Controller, error) 
 	seen := map[string]bool{}
 	for _, n := range nodes {
 		p := n.Profile
-		if seen[p.Node] || n.Capacity < 1 || n.Template < 100 || n.Template > 999999999 || n.Template >= p.FirstID && n.Template <= p.LastID {
+		if !validVNet(p.VNet) || !p.Platform.valid() || seen[p.Node] || n.Capacity < 1 || n.Template < 100 || n.Template > 999999999 || n.Template >= p.FirstID && n.Template <= p.LastID {
 			return nil, ErrBlocked
 		}
 		seen[p.Node] = true
@@ -148,7 +149,7 @@ func (c *Controller) Desired(demand int) int {
 	return min(max(demand, 0), c.limits.Running)
 }
 
-func (c *Controller) Reserve(ctx context.Context, job Job) (Record, error) {
+func (c *Controller) Reserve(ctx context.Context, job WorkflowClass) (Record, error) {
 	// Never serialize a worker's containment behind network inventory.
 	// Release takes allocate too, so a drain cannot be missed during I/O.
 	c.allocate.Lock()
@@ -161,16 +162,13 @@ func (c *Controller) Reserve(ctx context.Context, job Job) (Record, error) {
 	if len(c.slots) >= c.limits.Total {
 		return Record{}, ErrCapacity
 	}
-	live := job != (Job{})
+	live := job != (WorkflowClass{})
 	if live && (c.jobs == nil || !job.valid()) {
 		return Record{}, ErrBlocked
 	}
 	counts := map[string]int{}
 	for _, w := range c.slots {
 		counts[w.placement.Profile.Node]++
-		if live && w.r.Job == job {
-			return Record{}, ErrBlocked
-		}
 	}
 	c.mu.Unlock()
 	prefix, err := c.client.prefix(ctx)
@@ -180,7 +178,7 @@ func (c *Controller) Reserve(ctx context.Context, job Job) (Record, error) {
 	}
 	for _, n := range c.placements {
 		p := n.Profile
-		if !n.Qualified || counts[p.Node] >= n.Capacity || !p.Egress.valid(live) {
+		if live && job.Platform != p.Platform || !n.Qualified || counts[p.Node] >= n.Capacity || !p.Egress.valid(live) {
 			continue
 		}
 		for id := p.FirstID; id <= p.LastID; id++ {
@@ -204,7 +202,7 @@ func (c *Controller) Reserve(ctx context.Context, job Job) (Record, error) {
 			if ctx.Err() != nil || !prefix.Valid(now, c.limits.PrefixTTL) {
 				return Record{}, ErrBlocked
 			}
-			r := Record{Binding: b, Template: n.Template, Prefix: prefix, Created: now, Expires: now.Add(c.limits.Lifetime), Stage: "reserved", Job: job, Live: live}
+			r := Record{Binding: b, Template: n.Template, Prefix: prefix, Created: now, Expires: now.Add(c.limits.Lifetime), Stage: "reserved", Class: job, Live: live}
 			r.SeedRef, _, err = r.Render(p)
 			if err != nil {
 				return Record{}, err

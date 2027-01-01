@@ -9,7 +9,8 @@ import (
 
 // Port is normalized from Proxmox configuration readback.
 type Port struct {
-	Node, Pool, Attachment, Group, Policy, MAC, Device, Model, Input, Output, Set string
+ Network VNetState
+	Node, Pool, VNet, Group, Policy, MAC, Device, Model, Input, Output, Set string
 	NICs, Tag                                                                     int
 	Firewall, NICFirewall, MACFilter, IPFilter, NDP                               bool
 	DHCP, RA, Trunk, HA, OnBoot, Connected                                        bool
@@ -17,16 +18,11 @@ type Port struct {
 }
 
 func (b Binding) Port(p Profile) Port {
-	return Port{Node: p.Node, Pool: p.Pool, Attachment: p.Attachment, Group: p.Group, Policy: p.Policy,
+	return Port{Network: p.network(), Node: p.Node, Pool: p.Pool, VNet: p.VNet, Group: p.Group, Policy: p.Policy,
 		MAC: b.MAC, Device: "net0", Model: "virtio", Input: "DROP", Output: "DROP", Set: "ipfilter-net0",
-		NICs: 1, Tag: p.Tag, Firewall: true, NICFirewall: true, MACFilter: true, IPFilter: true, NDP: *p.NDP, Sources: b.Sources()}
+		NICs: 1, Firewall: true, NICFirewall: true, MACFilter: true, IPFilter: true, NDP: *p.NDP, Sources: b.Sources()}
 }
 
-type Job struct {
-	Repository, Workflow, SHA, InputsDigest string
-	Run, JobID                              int64
-	Attempt                                 int
-}
 
 // The adapter accepts only controller-created bindings. No arbitrary URLs,
 // methods, file paths, shell commands or free-form Proxmox options.
@@ -52,21 +48,19 @@ type workerClient interface {
 // A test seam only. No constructor enables registration. Minted bytes stay
 // in memory and can only be delivered to this generation's protected inbox.
 type jobClient interface {
-	eligible(context.Context, Job) bool
-	mint(context.Context, Binding) (int64, time.Time, []byte, error)
+	eligibility(context.Context, Platform) (Eligibility, error)
+	mint(context.Context, Binding, WorkflowClass) (int64, time.Time, []byte, error)
 	deliverOnce(context.Context, Binding, []byte) error
-	assigned(context.Context, Job, int64) bool
+	assignments(context.Context, int64) ([]Assignment, error)
 	revoke(context.Context, Binding, int64) error
 }
 
 var revision = regexp.MustCompile("^[a-f0-9]{40}$")
 
-func (j Job) valid() bool {
-	return j.Repository != "" && j.Workflow != "" && j.Run > 0 && j.JobID > 0 && j.Attempt == 1 && revision.MatchString(j.SHA) && digest.MatchString(j.InputsDigest)
-}
 
 // TemplateState comes from the node, config and approved image manifest.
 type TemplateState struct {
+ Network VNetState
 	ID                                           int
 	Node, Image, Model, Bridge                   string
 	NICs, Tag                                    int
@@ -79,7 +73,7 @@ func (n Placement) accepts(t TemplateState) bool {
 	p := n.Profile
 	return n.Qualified && t.ID == n.Template && t.Template && t.Stopped && t.Node == p.Node &&
 		t.Image == p.Image && t.ShapeMatches && t.NoCloud && t.Agent && !t.InheritedSeed &&
-		t.NICs == 1 && t.Model == "virtio" && t.Bridge == p.Attachment && t.Tag == p.Tag &&
+		t.NICs == 1 && t.Model == "virtio" && t.Bridge == p.VNet && t.Tag == 0 && t.Network.matches(p) &&
 		t.NICFirewall && t.Disconnected && !t.HA && !t.OnBoot && !t.Trunk
 }
 
@@ -123,7 +117,7 @@ func (c *Controller) valid(ctx context.Context, w *worker) error {
 	if ctx.Err() != nil || w.ctx.Err() != nil || !c.now().Before(w.r.Expires) {
 		return ErrBlocked
 	}
-	if w.r.Live && (c.jobs == nil || !c.jobs.eligible(ctx, w.r.Job)) {
+	if w.r.Live && !c.eligible(ctx, w.r.Class) {
 		return errors.New("assignment not authorized")
 	}
 	return nil
@@ -218,7 +212,7 @@ func (c *Controller) provision(ctx context.Context, w *worker) error {
 		return err
 	}
 	g, err := c.client.inspect(ctx, b)
-	if err != nil || !w.owns(g) || !g.Stopped || g.Port.NICs != 1 || g.Port.Connected || g.Port.HA || g.Port.OnBoot || g.Port.Trunk || !g.EmptyFirewall {
+	if err != nil || !w.owns(g) || !g.Stopped || !g.Port.disconnected(p) || !g.EmptyFirewall {
 		return ErrBlocked
 	}
 	r.Stage = "preparing"
@@ -226,7 +220,7 @@ func (c *Controller) provision(ctx context.Context, w *worker) error {
 		return err
 	}
 	g, err = c.client.inspect(ctx, b)
-	if err != nil || !w.owns(g) || g.Port.Connected || !g.Stopped || g.Port.MAC != b.MAC || !g.EmptyFirewall {
+	if err != nil || !w.owns(g) || !g.Port.disconnected(p) || !g.Stopped || g.Port.MAC != b.MAC || !g.EmptyFirewall {
 		return ErrBlocked
 	}
 	_, err = r.FirewallPlan(p, g.Stopped, !g.Port.Connected, g.EmptyFirewall, g.Port.Policy)
@@ -288,7 +282,7 @@ func (c *Controller) register(ctx context.Context, w *worker) error {
 	r := &w.r
 	b := r.Binding
 	r.Stage = "minting"
-	id, expiry, data, err := c.jobs.mint(ctx, b)
+	id, expiry, data, err := c.jobs.mint(ctx, b, r.Class)
 	defer clear(data)
 	r.Registration = id
 	if err != nil || id <= 0 || len(data) == 0 || !c.now().Before(expiry) {
@@ -302,7 +296,12 @@ func (c *Controller) register(ctx context.Context, w *worker) error {
 	if err = c.jobs.deliverOnce(ctx, b, data); err != nil {
 		return errors.New("delivery uncertain")
 	}
-	if !c.jobs.assigned(ctx, r.Job, id) || c.valid(ctx, w) != nil {
+	actual, err := c.jobs.assignments(ctx, id)
+	if err != nil || len(actual) != 1 || !actual[0].matches(r.Class, id, b.Runner) {
+		return ErrBlocked
+	}
+	r.Assignment = actual[0]
+	if c.valid(ctx, w) != nil {
 		return ErrBlocked
 	}
 	return nil
@@ -400,7 +399,7 @@ func (c *Controller) remove(ctx context.Context, w *worker) bool {
 
 // Run owns the generation until completion, cancellation or deadline.
 func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, interval time.Duration) error {
-	if done == nil || interval <= 0 || interval >= c.limits.PrefixTTL {
+	if done == nil || interval <= 0 || interval > 30*time.Second || interval >= c.limits.PrefixTTL {
 		return ErrBlocked
 	}
 	if err := c.admit(ctx, b); err != nil {
