@@ -2677,3 +2677,54 @@ func TestLinuxPilotExample(t *testing.T) {
 	require.Equal(t, 1, cfg.Scalesets[0].MaxAllocatedWorkers)
 	require.Equal(t, 8192, cfg.Scalesets[0].Profiles[0].MemoryMB)
 }
+
+func TestExternalRunnerIsolation(t *testing.T) {
+	data, err := os.ReadFile("../../docs/linux-pilot.example.yaml")
+	require.NoError(t, err)
+	t.Setenv("SCALESET_PROXMOX_AUTH_TOKEN_SECRET", "fixture")
+	base := strings.Replace(string(data), "/etc/scaleset/github-app.pem", keyPath(t), 1)
+	external := strings.Replace(base, "firewall: { enabled: true, security_group: runner-pilot }", "runner_isolation: external", 1)
+	cfg, err := config.Parse([]byte(external))
+	require.NoError(t, err)
+	require.Equal(t, "external", cfg.Proxmox.RunnerIsolation)
+	require.Equal(t, []string{"1.1.1.1", "1.0.0.1"}, cfg.Proxmox.RunnerDNS)
+	require.Len(t, cfg.Proxmox.RunnerNTP, 3)
+	require.Equal(t, "CI-Workers", cfg.Proxmox.ResourcePool)
+	require.False(t, cfg.Proxmox.Firewall.Enabled)
+	require.Empty(t, cfg.Proxmox.Firewall.SecurityGroup)
+	for _, change := range [][2]string{
+		{"runner_dns:", "# runner_dns:"},
+		{"runner_ntp:", "# runner_ntp:"},
+		{"1.0.0.1]", "1.1.1.1]"},
+		{"1.0.0.1]", "127.0.0.1]"},
+		{"1.0.0.1]", "1.0.0.1, 9.9.9.9, 8.8.8.8]"},
+		{"129.6.15.28", "ntp.example.org"},
+		{"129.6.15.28", "'::1'"},
+		{"129.6.15.28", "'192.0.2.1 iburst'"},
+		{"resource_pool: CI-Workers", ""},
+		{"resource_pool: CI-Workers", "resource_pool: '../other'"},
+		{"resource_pool: CI-Workers", "resource_pool: 'CI-Workers '"},
+		{"resource_pool: CI-Workers", "resource_pool: '*'"},
+		{"resource_pool: CI-Workers", "resource_pool: " + strings.Repeat("x", 65)},
+		{"runner_isolation: external", "firewall: { enabled: false }"},
+		{"runner_isolation: external", "runner_isolation: typo"},
+		{"runner_isolation: external", "runner_isolation: external\n  firewall: { enabled: true, security_group: runner }"},
+		{"runner_isolation: external", "runner_isolation: external\n  firewall: { security_group: stale }"},
+		{"runner_isolation: external", "runner_isolation: external\n  firewall: { dhcp: false }"},
+		{"vlan_tag: 123", "vlan_tag: 0"},
+		{"max_allocated_workers: 1", "max_allocated_workers: 2"},
+		{"max_concurrent_runners: 1", "max_concurrent_runners: 2"},
+		{"runner_generation:", "# runner_generation:"},
+		{"runner_snippet_dir:", "# runner_snippet_dir:"},
+		{"hot_size: 0", "hot_size: 1"},
+		{"warm_size: 0", "warm_size: 1"},
+		{"recycle_mode: destroy", "recycle_mode: snapshot_rollback"},
+	} {
+		bad := strings.Replace(external, change[0], change[1], 1)
+		require.NotEqual(t, external, bad)
+		_, err := config.Parse([]byte(bad))
+		require.Error(t, err, change[1])
+	}
+	_, err = config.Parse([]byte(strings.Replace(validPATYAML, "proxmox:", "proxmox:\n  runner_isolation: external", 1)))
+	require.ErrorContains(t, err, "runner_generation")
+}

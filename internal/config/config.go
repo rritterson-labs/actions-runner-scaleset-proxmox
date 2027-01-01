@@ -424,6 +424,13 @@ func (e ScaleSetEntry) asScaleSetConfig() ScaleSetConfig {
 
 // ProxmoxConfig configures the Proxmox VE connection and VM template/network.
 type ProxmoxConfig struct {
+	// ResourcePool is the pre-existing PVE destination pool for all worker clones.
+	ResourcePool string `yaml:"resource_pool,omitempty"`
+	// RunnerIsolation selects externally enforced isolation for the Linux pilot only.
+	RunnerIsolation string `yaml:"runner_isolation,omitempty"`
+	// Optional fixed IPv4 endpoints for the generation-checked runner image.
+	RunnerDNS []string `yaml:"runner_dns,omitempty"`
+	RunnerNTP []string `yaml:"runner_ntp,omitempty"`
 	// Pin both fields to enable the single-use Linux image protocol.
 	RunnerSnippetDir   string         `yaml:"runner_snippet_dir,omitempty"`
 	RunnerGeneration   string         `yaml:"runner_generation,omitempty"`
@@ -1777,6 +1784,9 @@ func (c *Config) Validate() error {
 	if err := c.validateStruct(); err != nil {
 		return err
 	}
+	if pool := c.Proxmox.ResourcePool; pool != "" && !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`).MatchString(pool) {
+		return errors.New("proxmox.resource_pool must be a simple pool ID (1-64 characters, starting with a letter or digit)")
+	}
 	if err := c.validateRunnerGeneration(); err != nil {
 		return err
 	}
@@ -1824,14 +1834,45 @@ func (c *Config) validateStruct() error {
 
 func (c *Config) validateRunnerGeneration() error {
 	gen := c.Proxmox.RunnerGeneration
-	if gen == "" && c.Proxmox.RunnerSnippetDir == "" {
+	dns, ntp := c.Proxmox.RunnerDNS, c.Proxmox.RunnerNTP
+	if len(dns)+len(ntp) > 0 {
+		if len(dns) < 1 || len(dns) > 3 || len(ntp) < 1 || len(ntp) > 4 {
+			return errors.New("configure runner_dns (1-3 addresses) and runner_ntp (1-4 addresses) together")
+		}
+		for _, servers := range [][]string{dns, ntp} {
+			seen := make(map[string]bool)
+			for _, server := range servers {
+				addr, err := netip.ParseAddr(server)
+				if err != nil || !addr.Is4() || !addr.IsGlobalUnicast() || seen[server] {
+					return errors.New("runner_dns and runner_ntp each require distinct unicast IPv4 literals")
+				}
+				seen[server] = true
+			}
+		}
+	} else if gen == "" && c.Proxmox.RunnerSnippetDir == "" && c.Proxmox.RunnerIsolation == "" {
 		return nil
 	}
 	if !regexp.MustCompile(`^[a-f0-9]{40}-[1-9][0-9]{0,19}-[1-9][0-9]{0,19}$`).MatchString(gen) {
 		return fmt.Errorf("proxmox.runner_generation must match the runner manifest commit-run-attempt")
 	}
-	if !filepath.IsAbs(c.Proxmox.RunnerSnippetDir) || filepath.Clean(c.Proxmox.RunnerSnippetDir) == "/" || !regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]*$`).MatchString(c.Proxmox.Storage.Snippets) || c.Proxmox.Network.VLANTag < 1 || !c.Proxmox.Firewall.Enabled {
-		return fmt.Errorf("runner_generation requires a dedicated absolute runner_snippet_dir, snippets storage, access VLAN and firewall")
+	if !filepath.IsAbs(c.Proxmox.RunnerSnippetDir) || filepath.Clean(c.Proxmox.RunnerSnippetDir) == "/" || !regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]*$`).MatchString(c.Proxmox.Storage.Snippets) || c.Proxmox.Network.VLANTag < 1 {
+		return fmt.Errorf("runner_generation requires a dedicated absolute runner_snippet_dir, snippets storage and access VLAN")
+	}
+	switch c.Proxmox.RunnerIsolation {
+	case "":
+		if !c.Proxmox.Firewall.Enabled {
+			return errors.New("runner_generation requires the Proxmox firewall unless runner_isolation is explicitly external")
+		}
+	case "external":
+		if c.Proxmox.ResourcePool == "" {
+			return errors.New("external runner_isolation requires proxmox.resource_pool")
+		}
+		fw := c.Proxmox.Firewall
+		if fw.Enabled || fw.SecurityGroup != "" || fw.DHCP != nil {
+			return errors.New("external runner_isolation conflicts with Proxmox firewall settings")
+		}
+	default:
+		return errors.New("unsupported proxmox.runner_isolation")
 	}
 	if c.Cluster.Mode != "standalone" || len(c.Scalesets) != 1 || len(c.Scalesets[0].Profiles) != 1 || c.Pool.RecycleMode != RecycleModeDestroy {
 		return fmt.Errorf("runner_generation requires standalone mode, one scale set, one profile and destroy mode")

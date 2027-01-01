@@ -125,3 +125,92 @@ func TestSeedReadbackAndStartBudget(t *testing.T) {
 	require.True(t, delayed.Load())
 	require.Less(t, time.Since(start), 2*time.Second)
 }
+
+func TestExternalRunnerNIC(t *testing.T) {
+	p := &pmox{}
+	p.cfg.Network.Bridge = "vmbr0"
+	p.cfg.Network.VLANTag = 123
+	var upgrade proxmox.IntOrBool
+	const nic = "virtio=02:00:00:00:00:AA,bridge=vmbr0,tag=123"
+	c := &proxmox.VirtualMachineConfig{CIType: "nocloud", CIUpgrade: &upgrade, Nets: map[string]string{"net0": nic}}
+	_, err := p.runnerMAC(c)
+	require.Error(t, err)
+	p.cfg.RunnerIsolation = "external"
+	for _, suffix := range []string{"", ",firewall=0", ",firewall=1", ",queues=2"} {
+		c.Nets["net0"] = nic + suffix
+		mac, err := p.runnerMAC(c)
+		require.NoError(t, err)
+		require.Equal(t, "02:00:00:00:00:aa", mac)
+	}
+	for _, bad := range []string{
+		nic + ",trunks=1", nic + ",tag=456", nic + ",bridge=vmbr1", nic + ",firewall=0,firewall=1", nic + ",firewall=2",
+		strings.Replace(nic, "vmbr0", "vmbr1", 1), strings.TrimSuffix(nic, ",tag=123"),
+		strings.Replace(nic, "virtio", "e1000", 1), nic + ",virtio=02:00:00:00:00:BB",
+	} {
+		c.Nets["net0"] = bad
+		_, err := p.runnerMAC(c)
+		require.Error(t, err, bad)
+	}
+	c.Nets["net0"], c.Nets["net1"] = nic, nic
+	_, err = p.runnerMAC(c)
+	require.Error(t, err)
+}
+
+func TestExternalSnippetSlotReuse(t *testing.T) {
+	p := &pmox{}
+	dir := t.TempDir()
+	p.cfg.RunnerSnippetDir = dir
+	p.cfg.Storage.Snippets = "runner-seeds"
+	marker := filepath.Join(dir, ".runner-storage")
+	require.NoError(t, os.WriteFile(marker, []byte("other\n"), 0600))
+	vm := &VM{VMID: 10000, InstanceID: "iid-first"}
+	_, first := p.snippets(vm, "02:00:00:00:ab:01")
+	require.ErrorContains(t, p.publishSeed(first), "marker")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	require.NoError(t, os.WriteFile(marker, []byte("runner-seeds\n"), 0600))
+	require.NoError(t, p.publishSeed(first))
+	metadata := filepath.Join(dir, "runner-10000-meta.yaml")
+	old, err := os.Stat(metadata)
+	require.NoError(t, err)
+	vm.InstanceID = "iid-second"
+	_, second := p.snippets(vm, "02:00:00:00:ab:02")
+	require.NoError(t, p.publishSeed(second))
+	for name, want := range second {
+		path := filepath.Join(dir, name)
+		fi, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0640), fi.Mode().Perm())
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want, string(data))
+		if path == metadata {
+			require.False(t, os.SameFile(old, fi))
+		}
+	}
+	entries, err = os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 4)
+}
+
+func TestRunnerFixedSources(t *testing.T) {
+	p := &pmox{}
+	p.cfg.RunnerDNS = []string{"1.1.1.1", "1.0.0.1"}
+	p.cfg.RunnerNTP = []string{"129.6.15.28", "132.163.97.1", "132.163.96.1"}
+	vm := &VM{VMID: 10000, InstanceID: "iid-test"}
+	_, files := p.snippets(vm, "02:00:00:00:ab:01")
+	for _, kind := range []string{"user", "network"} {
+		data, err := os.ReadFile("testdata/fixed-" + kind + ".yaml")
+		require.NoError(t, err)
+		require.Equal(t, string(data), files["runner-10000-"+kind+".yaml"])
+	}
+	p.cfg.RunnerDNS = []string{"192.0.2.1"}
+	p.cfg.RunnerNTP = []string{"192.0.2.2"}
+	_, other := p.snippets(vm, "02:00:00:00:ab:02")
+	require.Contains(t, other["runner-10000-network.yaml"], "addresses: [192.0.2.1]")
+	require.Contains(t, other["runner-10000-user.yaml"], "server 192.0.2.2 iburst")
+	require.NotContains(t, other["runner-10000-user.yaml"], "129.6.15.28")
+	require.Equal(t, files["runner-10000-meta.yaml"], other["runner-10000-meta.yaml"])
+}

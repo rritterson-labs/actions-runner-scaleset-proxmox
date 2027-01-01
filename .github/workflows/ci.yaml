@@ -160,7 +160,30 @@ jobs:
           cache: true
 
       - name: Build binary
-        run: go build -o bin/scaleset ./cmd/scaleset
+        run: |
+          go build -trimpath -ldflags "-X main.version=$GITHUB_SHA" -o bin/scaleset ./cmd/scaleset
+          test "$(bin/scaleset version)" = "$GITHUB_SHA"
+
+      - name: Record Linux controller candidate
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: bin
+        run: |
+          test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
+          printf '%s\n' "$GITHUB_SHA" > REVISION
+          sha256sum scaleset REVISION > SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+
+      - name: Upload short-lived controller candidate
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: controller-linux-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            bin/scaleset
+            bin/REVISION
+            bin/SHA256SUMS
+          retention-days: 3
+          if-no-files-found: error
 
   helm-lint:
     name: Helm Lint

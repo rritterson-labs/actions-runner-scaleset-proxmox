@@ -1,0 +1,13 @@
+version: 2
+ethernets:
+  primary:
+    match:
+      macaddress: "02:00:00:00:ab:01"
+    dhcp4: true
+    dhcp-identifier: mac
+    dhcp4-overrides:
+      use-dns: false
+      use-ntp: false
+    nameservers:
+      addresses: [1.1.1.1, 1.0.0.1]
+    accept-ra: true

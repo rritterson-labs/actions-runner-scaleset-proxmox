@@ -21,10 +21,30 @@ var virtioMAC = regexp.MustCompile(`^virtio=([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})
 func (p *pmox) runnerMAC(c *proxmox.VirtualMachineConfig) (string, error) {
 	nic := strings.Split(c.Nets["net0"], ",")
 	mac := virtioMAC.FindStringSubmatch(nic[0])
-	if len(c.Nets) != 1 || mac == nil || !slices.Contains(nic, "bridge="+p.cfg.Network.Bridge) ||
-		!slices.Contains(nic, fmt.Sprintf("tag=%d", p.cfg.Network.VLANTag)) || !slices.Contains(nic, "firewall=1") ||
-		strings.Contains(c.Nets["net0"], "trunks=") {
-		return "", errors.New("expected one tagged VirtIO access NIC with firewall")
+	if len(c.Nets) != 1 || mac == nil {
+		return "", errors.New("expected a single VirtIO net0")
+	}
+	// Recheck the actual access port on each seed verification. Reject
+	// ambiguous duplicate fields even if one value matches the profile.
+	fields := make(map[string]string)
+	for _, option := range nic[1:] {
+		key, value, ok := strings.Cut(option, "=")
+		_, duplicate := fields[key]
+		if !ok || key == "" || strings.TrimSpace(key) != key || duplicate || key == "trunks" || key == "virtio" {
+			return "", errors.New("invalid runner access NIC options")
+		}
+		fields[key] = value
+	}
+	if fields["bridge"] != p.cfg.Network.Bridge || fields["tag"] != fmt.Sprint(p.cfg.Network.VLANTag) {
+		return "", errors.New("expected runner access bridge and VLAN")
+	}
+	flag, present := fields["firewall"]
+	if p.cfg.RunnerIsolation == "external" {
+		if present && flag != "0" && flag != "1" {
+			return "", errors.New("invalid runner NIC firewall flag")
+		}
+	} else if flag != "1" {
+		return "", errors.New("expected runner NIC firewall")
 	}
 	if c.CIType != "nocloud" || c.CIUpgrade == nil || bool(*c.CIUpgrade) || c.CIUser != "" || c.CIPassword != "" || c.SSHKeys != "" {
 		return "", errors.New("expected NoCloud without login settings or upgrades")
@@ -36,10 +56,45 @@ func (p *pmox) snippets(vm *VM, mac string) (string, map[string]string) {
 	prefix := fmt.Sprintf("runner-%d-", vm.VMID)
 	storage := p.cfg.Storage.Snippets + ":snippets/" + prefix
 	custom := "user=" + storage + "user.yaml,network=" + storage + "network.yaml,meta=" + storage + "meta.yaml"
+	user := fmt.Sprintf("#cloud-config\nhostname: runner-%d\nusers: []\ndisable_root: true\nssh_pwauth: false\n", vm.VMID)
+	network := fmt.Sprintf("version: 2\nethernets:\n  primary:\n    match:\n      macaddress: %q\n    dhcp4: true\n    dhcp-identifier: mac\n", mac)
+	if len(p.cfg.RunnerDNS) == 0 {
+		user += "package_upgrade: false\n"
+	} else {
+		// Config validation restricts both lists to IPv4 literals. Replace the
+		// main configuration so DHCP and distro source directories cannot add peers.
+		network += fmt.Sprintf(`    dhcp4-overrides:
+      use-dns: false
+      use-ntp: false
+    nameservers:
+      addresses: [%s]
+    accept-ra: true
+`, strings.Join(p.cfg.RunnerDNS, ", "))
+		user += `package_update: false
+package_upgrade: false
+write_files:
+  - path: /etc/chrony/chrony.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+`
+		for _, peer := range p.cfg.RunnerNTP {
+			user += "      server " + peer + " iburst minpoll 8 maxpoll 12\n"
+		}
+		user += `      driftfile /var/lib/chrony/chrony.drift
+      maxupdateskew 100.0
+      rtcsync
+      makestep 1 3
+      leapseclist /usr/share/zoneinfo/leap-seconds.list
+      port 0
+runcmd:
+  - [systemctl, restart, chrony.service]
+`
+	}
 	return custom, map[string]string{
 		prefix + "meta.yaml":    "instance-id: " + vm.InstanceID + "\n",
-		prefix + "user.yaml":    fmt.Sprintf("#cloud-config\nhostname: runner-%d\nusers: []\ndisable_root: true\nssh_pwauth: false\npackage_upgrade: false\n", vm.VMID),
-		prefix + "network.yaml": fmt.Sprintf("version: 2\nethernets:\n  primary:\n    match:\n      macaddress: %q\n    dhcp4: true\n    dhcp-identifier: mac\n", mac),
+		prefix + "user.yaml":    user,
+		prefix + "network.yaml": network,
 	}
 }
 

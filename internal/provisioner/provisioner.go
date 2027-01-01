@@ -600,7 +600,7 @@ func (p *pmox) Clone(ctx context.Context, opts CloneOptions) (*VM, error) {
 		return nil, fmt.Errorf("get template vm: %w", err)
 	}
 
-	newID, task, err := templateVM.Clone(ctx, buildLibCloneOptions(opts, templateNodeName))
+	newID, task, err := templateVM.Clone(ctx, buildLibCloneOptions(opts, templateNodeName, p.cfg.ResourcePool))
 	if err != nil {
 		return nil, fmt.Errorf("issue clone: %w", err)
 	}
@@ -778,8 +778,10 @@ func (p *pmox) resolveTemplateNode(ctx context.Context, opts CloneOptions) (stri
 // Target/Storage unset (the library mandates the new VM stays on
 // the template node). Full clones may optionally Target a different
 // node and Storage a different pool.
-func buildLibCloneOptions(opts CloneOptions, templateNodeName string) *proxmox.VirtualMachineCloneOptions {
+func buildLibCloneOptions(opts CloneOptions, templateNodeName, resourcePool string) *proxmox.VirtualMachineCloneOptions {
 	cloneOpts := &proxmox.VirtualMachineCloneOptions{
+		// PVE authorizes allocation against the destination pool at clone time.
+		Pool:  resourcePool,
 		NewID: opts.NewVMID,
 		Name:  opts.Name,
 	}
