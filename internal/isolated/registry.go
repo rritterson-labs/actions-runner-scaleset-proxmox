@@ -13,7 +13,7 @@ var ErrCapacity = errors.New("worker capacity exhausted")
 
 type Limits struct {
 	Running, Total, Cleanup int
-	Lifetime, OutageTimeout     time.Duration
+	Lifetime, OutageTimeout time.Duration
 }
 
 type Placement struct {
@@ -75,17 +75,21 @@ type Controller struct {
 	now        func() time.Time
 	cleanup    chan struct{}
 	enabled    bool
-	prefix Prefix
- routes routeMonitor
+	prefix     Prefix
+	routes     routeMonitor
 }
 
 func New(l Limits, nodes []Placement, client workerClient) (*Controller, error) {
 	if client == nil || len(nodes) == 0 || l.Running < 1 || l.Total < l.Running || l.Cleanup < 1 || l.Cleanup > l.Total || l.Lifetime <= 0 || l.OutageTimeout < 0 {
 		return nil, ErrBlocked
 	}
-	if l.OutageTimeout==0 { l.OutageTimeout=DefaultOutageTimeout }
- if l.OutageTimeout<=routeInterval {return nil,ErrBlocked}
- seen := map[string]bool{}
+	if l.OutageTimeout == 0 {
+		l.OutageTimeout = DefaultOutageTimeout
+	}
+	if l.OutageTimeout <= routeInterval {
+		return nil, ErrBlocked
+	}
+	seen := map[string]bool{}
 	for _, n := range nodes {
 		p := n.Profile
 		if !validVNet(p.VNet) || !p.Platform.valid() || seen[p.Node] || n.Capacity < 1 || n.Template < 100 || n.Template > 999999999 || n.Template >= p.FirstID && n.Template <= p.LastID {
@@ -96,7 +100,7 @@ func New(l Limits, nodes []Placement, client workerClient) (*Controller, error) 
 			return nil, err
 		}
 		first := nodes[0].Profile
-		if !label.MatchString(p.Interface) || first.Interface!=p.Interface || first.Subnet != p.Subnet || first.Offset != p.Offset || first.FirstID != p.FirstID || first.LastID != p.LastID {
+		if !label.MatchString(p.Interface) || first.Interface != p.Interface || first.Subnet != p.Subnet || first.Offset != p.Offset || first.FirstID != p.FirstID || first.LastID != p.LastID {
 			return nil, ErrBlocked
 		}
 	}
@@ -120,11 +124,11 @@ func (c *Controller) Release(ctx context.Context) error {
 	defer c.allocate.Unlock()
 	c.gate.Lock()
 	defer c.gate.Unlock()
- c.routes.read.Lock()
- defer c.routes.read.Unlock()
+	c.routes.read.Lock()
+	defer c.routes.read.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.enabled || c.routes.users!=0 {
+	if c.enabled || c.routes.users != 0 {
 		return ErrBlocked
 	}
 	for _, w := range c.slots {
@@ -141,7 +145,7 @@ func (c *Controller) Release(ctx context.Context) error {
 	}
 	clear(c.slots)
 	c.prefix = p
- c.routes.failed=false
+	c.routes.failed = false
 	c.enabled = true
 	return nil
 }

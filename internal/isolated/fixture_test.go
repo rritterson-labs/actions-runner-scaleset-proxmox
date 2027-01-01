@@ -11,8 +11,8 @@ import (
 )
 
 type fake struct {
- reads int
- clock func() time.Time
+	reads                                            int
+	clock                                            func() time.Time
 	mu                                               sync.Mutex
 	now                                              time.Time
 	route                                            Prefix
@@ -70,12 +70,16 @@ func (f *fake) prefix(context.Context) (Prefix, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
- if f.fail == "route" {
+	if f.fail == "route" {
 		return Prefix{}, ErrBlocked
 	}
-	p:=f.route
- if f.clock!=nil { p.Observed=f.clock() } else if f.fail!="stale" { p.Observed=f.now }
- return p,nil
+	p := f.route
+	if f.clock != nil {
+		p.Observed = f.clock()
+	} else if f.fail != "stale" {
+		p.Observed = f.now
+	}
+	return p, nil
 }
 func (f *fake) vacant(_ context.Context, b Binding) (bool, error) {
 	f.mu.Lock()
@@ -163,7 +167,9 @@ func (f *fake) readiness(_ context.Context, b Binding) (Readiness, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	q := Readiness{b.Generation, b.Image, b.Instance, "boot", b.Sources(), true, true, true, true, true, true}
- if f.fail=="link-local" { q.Sources[2]="fe80::bad/128" }
+	if f.fail == "link-local" {
+		q.Sources[2] = "fe80::bad/128"
+	}
 	if f.fail == "address" {
 		q.Sources[1] = "2001:db8::1/128"
 	}

@@ -108,8 +108,10 @@ func (c *Controller) check(ctx context.Context, w *worker, stopped, connected bo
 }
 
 func (c *Controller) valid(ctx context.Context, w *worker) error {
-	p,ok:=c.observation(w)
- if !ok {return errRoutes}
+	p, ok := c.observation(w)
+	if !ok {
+		return errRoutes
+	}
 	if ctx.Err() != nil || w.ctx.Err() != nil || !c.now().Before(w.r.Expires) {
 		return ErrBlocked
 	}
@@ -125,7 +127,7 @@ func (c *Controller) valid(ctx context.Context, w *worker) error {
 		}
 	}
 	now := c.now()
-	if ctx.Err() != nil || w.ctx.Err() != nil || !now.Before(w.r.Expires) || !c.allowed(w,p) {
+	if ctx.Err() != nil || w.ctx.Err() != nil || !now.Before(w.r.Expires) || !c.allowed(w, p) {
 		return ErrBlocked
 	}
 	w.r.Prefix = p
@@ -254,8 +256,10 @@ func (c *Controller) provision(ctx context.Context, w *worker) error {
 	if err = c.check(boot, w, false, false); err != nil {
 		return err
 	}
-	if err=c.fresh(boot,w);err!=nil{return err}
- if err = c.task(boot, w, func() (string, error) {
+	if err = c.fresh(boot, w); err != nil {
+		return err
+	}
+	if err = c.task(boot, w, func() (string, error) {
 		return c.submit(boot, w, func() (string, error) { return c.client.connect(boot, b) })
 	}); err != nil {
 		return err
@@ -291,8 +295,10 @@ func (c *Controller) register(ctx context.Context, w *worker) error {
 	}
 	r := &w.r
 	b := r.Binding
-	if err:=c.fresh(ctx,w);err!=nil{return err}
- r.Stage = "minting"
+	if err := c.fresh(ctx, w); err != nil {
+		return err
+	}
+	r.Stage = "minting"
 	id, expiry, data, err := c.jobs.mint(ctx, b, r.Class)
 	defer clear(data)
 	r.Registration = id
@@ -300,7 +306,7 @@ func (c *Controller) register(ctx context.Context, w *worker) error {
 		return ErrBlocked
 	}
 	q, err := c.client.readiness(ctx, b)
-	if err != nil || q.Check(b, r.Boot) != nil || c.check(ctx, w, false, true) != nil || c.fresh(ctx,w)!=nil || !c.now().Before(expiry) {
+	if err != nil || q.Check(b, r.Boot) != nil || c.check(ctx, w, false, true) != nil || c.fresh(ctx, w) != nil || !c.now().Before(expiry) {
 		return ErrBlocked
 	}
 	r.Stage = "delivering"
@@ -337,8 +343,6 @@ func (c *Controller) Retire(ctx context.Context, b Binding) error {
 
 func (c *Controller) cleanupLocked(w *worker) error {
 	w.cancel()
-	c.cleanup <- struct{}{}
-	defer func() { <-c.cleanup }()
 	r := &w.r
 	b := r.Binding
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -379,6 +383,13 @@ func (c *Controller) remove(ctx context.Context, w *worker) bool {
 	} else {
 		revoked <- true
 	}
+	// Do not queue containment behind another worker's deletion.
+	select {
+	case c.cleanup <- struct{}{}:
+		defer func() { <-c.cleanup }()
+	case <-ctx.Done():
+		return false
+	}
 	for _, task := range r.Tasks {
 		if c.client.await(ctx, b, task) != nil {
 			return false
@@ -414,7 +425,7 @@ func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, i
 		return ErrBlocked
 	}
 	defer c.monitor()()
- if err := c.admit(ctx, b); err != nil {
+	if err := c.admit(ctx, b); err != nil {
 		return err
 	}
 	w := c.lookup(b)
@@ -432,7 +443,7 @@ func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, i
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), c.Retire(ctx, b))
 		case <-w.ctx.Done():
-			return errors.Join(ErrBlocked,c.Retire(ctx,b))
+			return errors.Join(ErrBlocked, c.Retire(ctx, b))
 		case <-done:
 			return c.Retire(ctx, b)
 		case <-ticker.C:

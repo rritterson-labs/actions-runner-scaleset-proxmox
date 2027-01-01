@@ -62,8 +62,8 @@ func (p Profile) Slot(ip netip.Addr) (int, error) {
 }
 
 type Prefix struct {
-	Network  netip.Prefix
-	Observed time.Time
+	Network   netip.Prefix
+	Observed  time.Time
 	Interface string
 }
 
@@ -84,11 +84,11 @@ func EUI64(prefix netip.Prefix, mac net.HardwareAddr) (netip.Addr, error) {
 }
 
 type Binding struct {
- Network netip.Prefix
-	ProfileHash                                                      string
-	ID                                                               int
+	Network                                                           netip.Prefix
+	ProfileHash                                                       string
+	ID                                                                int
 	Generation, Instance, MAC, Runner, Node, Policy, Image, Interface string
-	V4, Global, Local                                                netip.Addr
+	V4, Global, Local                                                 netip.Addr
 }
 
 func NewBinding(p Profile, id int, prefix Prefix, now time.Time, ttl time.Duration) (Binding, error) {
@@ -124,7 +124,7 @@ func NewBinding(p Profile, id int, prefix Prefix, now time.Time, ttl time.Durati
 	local, err := EUI64(linkLocal, m)
 	return Binding{ProfileHash: p.hash(), ID: id, Generation: g, Instance: "iid-isolated-" + hex.EncodeToString(raw[22:]),
 		MAC: m.String(), Runner: fmt.Sprintf("worker-%d-%s", id, g), Node: p.Node,
-		Policy: p.Policy, Image: p.Image, Interface: prefix.Interface, Network:prefix.Network, V4: ip, Global: global, Local: local}, err
+		Policy: p.Policy, Image: p.Image, Interface: prefix.Interface, Network: prefix.Network, V4: ip, Global: global, Local: local}, err
 }
 
 func (b Binding) Sources() [3]string {

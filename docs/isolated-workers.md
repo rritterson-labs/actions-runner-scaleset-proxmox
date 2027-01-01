@@ -43,7 +43,7 @@ network:
   router_interface: example0
   route_origin: https://gateway.example
   route_refresh_seconds: 30
-  advertisement_max_age_seconds: null
+  existing_worker_outage_seconds: 300
   dns: [192.0.2.2, 192.0.2.3]
   ntp: [192.0.2.4]
   lookup: check.example
@@ -52,7 +52,14 @@ admission:
   startup_seconds: 90
 ```
 
-Missing qualification, NDP selection or hashes must block deployment. Live use also needs explicit authorization, controlled egress, a proxy, trust bundle digest and approved HTTPS checks. Never put credentials in this profile. The route client performs one validated HTTPS diagnostics read, disables redirects, bounds the response and retains no routing table. The parser accepts a JSON array and requires one matching ipv6 route with flags U, a numeric link# gateway and the configured OS interface. Descriptions are ignored. Reject conflicting routes and documentation prefixes. The proposed monitoring interval is at most 30 seconds and must be shorter than the approved observation lifetime. Read again before connecting and before delivery. A fresh matching advertisement observation and rollover semantics must be supplied by the approved network design. Do not hardcode a delegated prefix.
+Missing qualification, NDP selection or hashes must block deployment. Live use also needs explicit authorization, controlled egress, a proxy, trust bundle digest and approved HTTPS checks. Never put credentials in this profile. The route client performs one validated HTTPS diagnostics read, disables redirects, bounds the response and retains no routing table. The parser accepts a JSON array and requires one matching ipv6 route with flags U, a numeric link# gateway and the configured OS interface. Descriptions are ignored. Reject conflicting routes and documentation prefixes. Only the configured OS interface and selected global /64 identify a route. Keep the successful observation timestamp in memory. Workers still need SLAAC. A guest address mismatch fails that worker alone. Supervise router advertisements and rollover tests separately during infrastructure qualification.
+
+## Runtime routing
+
+- One shared poll every 30 seconds while workers are active. A successful unchanged route renews its observation. Per-worker health checks use that shared state. Each admission also reads at reservation, before connecting, before minting and before delivery. Polls and fresh reads are serialized.
+- Suspend new admission on failed, missing, conflicting, ambiguous or stale observations. Allow a five-second request budget beyond the polling interval for snapshot freshness. Require a new successful read for each exposure decision. Never derive freshness from guest reports.
+- Running workers can continue for up to 300 seconds from the last successful observation. Configure the existing-worker timeout above the polling interval. Failed requests never extend the deadline. Retain normal job deadlines and security checks during an outage.
+- A valid different prefix immediately invalidates workers bound to the old network. On rollover or timeout, cancel admission, stop positively identified workers and reconcile. Remain drained until explicit release with clean inventory. Never update source filters on a running guest to follow a new prefix.
 
 ## Network and workflow boundaries
 
