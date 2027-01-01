@@ -61,6 +61,7 @@ type worker struct {
 	quarantined bool
 }
 
+// Controller has one active process. A new instance always starts drained.
 type Controller struct {
 	allocate   sync.Mutex
 	mu         sync.Mutex

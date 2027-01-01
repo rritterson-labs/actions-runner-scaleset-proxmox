@@ -176,7 +176,7 @@ func TestOwnership(t *testing.T) {
 }
 
 func TestFailure(t *testing.T) {
-	for _, fault := range []string{"clone", "pending:clone", "connect", "rollover", "timeout", "address", "mint", "reboot", "delivery", "queue", "scope", "assignment", "github"} {
+	for _, fault := range []string{"connected-template", "clone", "pending:clone", "connect", "rollover", "timeout", "address", "mint", "reboot", "delivery", "queue", "scope", "assignment", "github"} {
 		t.Run(fault, func(t *testing.T) {
 			c, f, j := fixture(t, 1, true)
 			r, err := c.Reserve(t.Context(), j)
@@ -190,7 +190,7 @@ func TestFailure(t *testing.T) {
 			if err == nil || c.admit(t.Context(), r.Binding) == nil || f.mints > 1 || f.deliveries > 1 {
 				t.Fatal("admitted or replayed")
 			}
-			if fault == "pending:clone" && f.deletes != 0 {
+			if (fault == "pending:clone" || fault == "clone" || fault == "connected-template") && f.deletes != 0 {
 				t.Fatal("task pending")
 			}
 			if fault == "github" && (f.stops != 1 || f.deletes != 1 || len(c.slots) != 1) {
@@ -392,4 +392,47 @@ func TestAssignmentScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+type slowInventory struct {
+	*fake
+	waiting chan struct{}
+	resume  chan struct{}
+}
+
+func (s *slowInventory) vacant(ctx context.Context, b Binding) (bool, error) {
+	close(s.waiting)
+	select {
+	case <-s.resume:
+		return s.fake.vacant(ctx, b)
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func TestRetireWhileInventoryBlocked(t *testing.T) {
+	c, f, _ := fixture(t, 2, false)
+	r, err := c.Reserve(t.Context(), Job{})
+	must(t, err)
+	must(t, c.admit(t.Context(), r.Binding))
+	s := &slowInventory{f, make(chan struct{}), make(chan struct{})}
+	c.client = s
+	reserved := make(chan error, 1)
+	go func() {
+		_, err := c.Reserve(t.Context(), Job{})
+		reserved <- err
+	}()
+	<-s.waiting
+	retired := make(chan error, 1)
+	go func() { retired <- c.Retire(t.Context(), r.Binding) }()
+	select {
+	case err := <-retired:
+		must(t, err)
+	case <-time.After(time.Second):
+		close(s.resume)
+		t.Fatal("inventory blocked containment")
+	}
+	close(s.resume)
+	must(t, <-reserved)
+	must(t, c.Drain(t.Context()))
 }

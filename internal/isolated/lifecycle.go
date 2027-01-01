@@ -34,6 +34,7 @@ type workerClient interface {
 	inventory(context.Context) (Inventory, error)
 	prefix(context.Context) (Prefix, error)
 	vacant(context.Context, Binding) (bool, error)
+	template(context.Context, Placement) (TemplateState, error)
 	cloneStopped(context.Context, Record, fixedPlan) (string, error)
 	configureDisconnected(context.Context, Record, Profile) (string, error)
 	applyFirewall(context.Context, Record, Profile) (string, error)
@@ -44,6 +45,7 @@ type workerClient interface {
 	stopOwned(context.Context, Binding) (string, error)
 	removeOwned(context.Context, Binding) (string, error)
 	await(context.Context, Binding, string) error
+	quiescent(context.Context, Binding) (bool, error)
 	absent(context.Context, Record) (bool, error)
 }
 
@@ -61,6 +63,24 @@ var revision = regexp.MustCompile("^[a-f0-9]{40}$")
 
 func (j Job) valid() bool {
 	return j.Repository != "" && j.Workflow != "" && j.Run > 0 && j.JobID > 0 && j.Attempt == 1 && revision.MatchString(j.SHA) && digest.MatchString(j.InputsDigest)
+}
+
+// TemplateState comes from the node, config and approved image manifest.
+type TemplateState struct {
+	ID                                           int
+	Node, Image, Model, Bridge                   string
+	NICs, Tag                                    int
+	Template, Stopped, Disconnected, NICFirewall bool
+	HA, OnBoot, Trunk, InheritedSeed             bool
+	ShapeMatches, NoCloud, Agent                 bool
+}
+
+func (n Placement) accepts(t TemplateState) bool {
+	p := n.Profile
+	return n.Qualified && t.ID == n.Template && t.Template && t.Stopped && t.Node == p.Node &&
+		t.Image == p.Image && t.ShapeMatches && t.NoCloud && t.Agent && !t.InheritedSeed &&
+		t.NICs == 1 && t.Model == "virtio" && t.Bridge == p.Attachment && t.Tag == p.Tag &&
+		t.NICFirewall && t.Disconnected && !t.HA && !t.OnBoot && !t.Trunk
 }
 
 // All identity fields come from trusted provisioning inventory, never QGA.
@@ -178,6 +198,10 @@ func (c *Controller) provision(ctx context.Context, w *worker) error {
 	}
 	if !c.runPermit(w) {
 		return ErrCapacity
+	}
+	template, err := c.client.template(ctx, w.placement)
+	if err != nil || !w.placement.accepts(template) {
+		return errors.New("unapproved template")
 	}
 	free, err := c.client.vacant(ctx, b)
 	if err != nil || !free {
@@ -349,6 +373,11 @@ func (c *Controller) remove(ctx context.Context, w *worker) bool {
 		if c.client.await(ctx, b, task) != nil {
 			return false
 		}
+	}
+	// A lost submission response may have left a task with no known UPID.
+	quiet, err := c.client.quiescent(ctx, b)
+	if err != nil || !quiet {
+		return false
 	}
 	g, err = c.client.inspect(ctx, b)
 	if err != nil || !w.owns(g) || !g.Stopped {

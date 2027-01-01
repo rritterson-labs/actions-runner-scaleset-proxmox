@@ -232,3 +232,16 @@ func (f *fake) revoke(context.Context, Binding, int64) error {
 	}
 	return nil
 }
+
+func (f *fake) template(_ context.Context, n Placement) (TemplateState, error) {
+	p := n.Profile
+	return TemplateState{
+		ID: n.Template, Node: p.Node, Image: p.Image, Model: "virtio", Bridge: p.Attachment,
+		NICs: 1, Tag: p.Tag, Template: true, Stopped: true, Disconnected: f.fail != "connected-template",
+		NICFirewall: true, ShapeMatches: true, NoCloud: true, Agent: true,
+	}, nil
+}
+
+func (f *fake) quiescent(context.Context, Binding) (bool, error) {
+	return f.fail != "clone", nil
+}

@@ -29,8 +29,11 @@ jobs:
           GOTOOLCHAIN: local
           ISOLATED_TEST_OUTPUT: ${{ runner.temp }}
         run: |
-          go test -race -count=2 -v ./internal/isolated
+          go test -race -timeout=2m -count=3 -v ./internal/isolated
           go vet ./internal/isolated
+          # The trusted worker package must not pull in the general controller.
+          go list -deps ./internal/isolated > "$RUNNER_TEMP/packages"
+          if grep -E "/(adminapi|provisioner|app|pool|scaler)$|^os/exec$" "$RUNNER_TEMP/packages"; then exit 1; fi
           PYTHONPATH="$PWD/image" /usr/bin/python3 internal/isolated/image_contract.py
       - name: Report formatting
         if: always()
