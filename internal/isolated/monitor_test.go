@@ -2,6 +2,7 @@ package isolated
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,11 +21,13 @@ func TestSharedRouteLoop(t *testing.T) {
 				}
 				must(t, c.Release(t.Context()))
 				done := make(chan struct{})
+				var workers sync.WaitGroup
+				defer workers.Wait()
 				defer close(done)
 				for range 10 {
 					r, err := c.Reserve(t.Context(), WorkflowClass{})
 					must(t, err)
-					go func() { c.Run(t.Context(), r.Binding, done, time.Second) }()
+					workers.Go(func() { c.Run(t.Context(), r.Binding, done, time.Second) })
 				}
 				var calls, links, stops, slots, users int
 				var observed time.Time

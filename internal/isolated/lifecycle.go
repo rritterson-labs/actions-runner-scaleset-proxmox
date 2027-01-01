@@ -329,7 +329,7 @@ func (c *Controller) Retire(ctx context.Context, b Binding) error {
 	if w == nil {
 		return ErrBlocked
 	}
-	w.cancel()
+	w.cancel(nil)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.r.Stage == "released" {
@@ -342,7 +342,7 @@ func (c *Controller) Retire(ctx context.Context, b Binding) error {
 }
 
 func (c *Controller) cleanupLocked(w *worker) error {
-	w.cancel()
+	w.cancel(nil)
 	r := &w.r
 	b := r.Binding
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -443,13 +443,18 @@ func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, i
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), c.Retire(ctx, b))
 		case <-w.ctx.Done():
-			return errors.Join(ErrBlocked, c.Retire(ctx, b))
+			if context.Cause(w.ctx) == errRoutes {
+				return errors.Join(errRoutes, c.Retire(ctx, b))
+			}
+			return ErrBlocked
 		case <-done:
 			return c.Retire(ctx, b)
 		case <-ticker.C:
 			check, cancel := context.WithTimeout(ctx, interval)
+			stop := context.AfterFunc(w.ctx, cancel)
 			w.mu.Lock()
 			err := c.check(check, w, false, true)
+			stop()
 			w.mu.Unlock()
 			cancel()
 			if err != nil {

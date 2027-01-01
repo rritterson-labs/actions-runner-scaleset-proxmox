@@ -75,7 +75,7 @@ func (c *Controller) fresh(ctx context.Context, w *worker) error {
 func (c *Controller) invalidateLocked() {
 	c.enabled = false
 	for _, w := range c.slots {
-		w.cancel()
+		w.cancel(errRoutes)
 	}
 }
 

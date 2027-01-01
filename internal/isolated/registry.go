@@ -56,7 +56,7 @@ type worker struct {
 	mu          sync.Mutex
 	r           Record
 	placement   Placement
-	cancel      context.CancelFunc
+	cancel      context.CancelCauseFunc
 	ctx         context.Context
 	running     bool // protected by the allocation lock, counts through cleanup
 	quarantined bool
@@ -217,7 +217,7 @@ func (c *Controller) Reserve(ctx context.Context, job WorkflowClass) (Record, er
 			if err != nil {
 				return Record{}, err
 			}
-			run, cancel := context.WithCancel(context.Background())
+			run, cancel := context.WithCancelCause(context.Background())
 			c.slots[id] = &worker{r: r, placement: n, ctx: run, cancel: cancel}
 			return r, nil
 		}
@@ -243,7 +243,7 @@ func (c *Controller) Drain(ctx context.Context) error {
 	c.enabled = false
 	var pending []Binding
 	for _, w := range c.slots {
-		w.cancel()
+		w.cancel(nil)
 		if !w.quarantined {
 			pending = append(pending, w.r.Binding)
 		}
