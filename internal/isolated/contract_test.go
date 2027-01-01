@@ -63,13 +63,13 @@ func TestRoutes(t *testing.T) {
 	f := newFake()
 	const entry = `{"proto":"ipv6","intf_description":"example","destination":"2600:abcd:42::/64","netif":"r0","gateway":"link#4","flags":"U"}`
 	for _, row := range []string{entry, "", entry + "," + entry, strings.Replace(entry, "r0", "r1", 1),
-		strings.Replace(entry, "link#4", "fe80::1", 1), strings.Replace(entry, "abcd", "abce", 1), entry + ",null", strings.Replace(entry, "ipv6", "inet6", 1), entry + "," + strings.Replace(entry, "r0", "r1", 1), strings.Replace(entry, "link#4", "link#0", 1)} {
-		_, err := selectPrefix([]byte("["+row+"]"), "r0", f.route, f.now, time.Minute)
+		strings.Replace(entry, "link#4", "fe80::1", 1), strings.Replace(entry, "2600:abcd:42", "2001:db8:42", 1), entry + ",null", strings.Replace(entry, "ipv6", "inet6", 1), entry + "," + strings.Replace(entry, "r0", "r1", 1), strings.Replace(entry, "link#4", "link#0", 1)} {
+		_, err := selectPrefix([]byte("["+row+"]"), "r0", f.now)
 		if (err == nil) != (row == entry) {
 			t.Fatal(row)
 		}
 	}
-	if _, err := selectPrefix([]byte("["+entry+"]"), "r0", f.route, f.now.Add(time.Minute), time.Minute); err == nil {
+	if f.route.Valid(f.now.Add(time.Minute), time.Minute) {
 		t.Fatal("expired")
 	}
 }
@@ -156,13 +156,13 @@ func TestDynamicRoute(t *testing.T) {
 			t.Fatal(bad)
 		}
 	}
-	got, err := selectPrefix([]byte("["+row+"]"), "vlan0.123", f.route, f.now, time.Minute)
+	got, err := selectPrefix([]byte("["+row+"]"), "vlan0.123", f.now)
 	must(t, err)
-	if got != f.route {
+	if got.Network != f.route.Network || got.Interface != "vlan0.123" || got.Observed != f.now {
 		t.Fatal(got)
 	}
 	for _, other := range []string{strings.Replace(row, "abcd", "abce", 1), strings.Replace(row, "link#735", "link#111", 1)} {
-		if _, err := selectPrefix([]byte("["+row+","+other+"]"), "vlan0.123", f.route, f.now, time.Minute); err == nil {
+		if _, err := selectPrefix([]byte("["+row+","+other+"]"), "vlan0.123", f.now); err == nil {
 			t.Fatal("ambiguous")
 		}
 	}
@@ -253,7 +253,7 @@ func TestPoolMonitoring(t *testing.T) {
 			case "scope":
 				f.fail = "scope"
 			case "expired":
-				f.now = f.now.Add(c.limits.PrefixTTL)
+				f.now = f.now.Add(c.limits.OutageTimeout)
 			}
 			if c.check(t.Context(), w, false, true) == nil {
 				t.Fatal("drift accepted")

@@ -20,9 +20,8 @@ type route struct {
 var connected = regexp.MustCompile(`^link#[1-9][0-9]*$`)
 var errRoutes = errors.New("unverified connected IPv6 route")
 
-// ReadPrefix requires a fresh advertisement observation. A routing
-// table alone cannot certify the age or revision of a router advertisement.
-func ReadPrefix(ctx context.Context, origin, iface, key, secret string, ad Prefix, ttl time.Duration) (Prefix, error) {
+// ReadPrefix retains only the connected route and its local observation time.
+func ReadPrefix(ctx context.Context, origin, iface, key, secret string) (Prefix, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" ||
 		u.RawQuery != "" || u.Fragment != "" || key == "" || secret == "" || !label.MatchString(iface) {
@@ -49,15 +48,15 @@ func ReadPrefix(ctx context.Context, origin, iface, key, secret string, ad Prefi
 	if err != nil || len(data) >= 1<<20 {
 		return Prefix{}, errRoutes
 	}
-	return selectPrefix(data, iface, ad, time.Now(), ttl)
+	return selectPrefix(data, iface, time.Now())
 }
 
-func selectPrefix(data []byte, iface string, ad Prefix, now time.Time, ttl time.Duration) (Prefix, error) {
+func selectPrefix(data []byte, iface string, now time.Time) (Prefix, error) {
 	var table []*route
-	if !label.MatchString(iface) || !ad.Valid(now, ttl) || json.Unmarshal(data, &table) != nil {
+	if !label.MatchString(iface) || now.IsZero() || json.Unmarshal(data, &table) != nil {
 		return Prefix{}, errRoutes
 	}
-	count := 0
+	var selected netip.Prefix
 	for _, r := range table {
 		if r == nil || len(r.Children) != 0 {
 			return Prefix{}, errRoutes
@@ -75,20 +74,25 @@ func selectPrefix(data []byte, iface string, ad Prefix, now time.Time, ttl time.
 			continue
 		}
 		if r.Netif != iface {
-			if p.Masked() == ad.Network {
-				return Prefix{}, errRoutes
-			}
 			continue
 		}
-		if r.Proto != "ipv6" || !connected.MatchString(r.Gateway) || r.Flags != "U" || ad.Network != p {
+		if selected.IsValid() || !usableGlobal(p.Addr()) || p != p.Masked() ||
+			r.Proto != "ipv6" || !connected.MatchString(r.Gateway) || r.Flags != "U" {
 			return Prefix{}, errRoutes
 		}
-		count++
+		selected = p
 	}
-	if count != 1 {
+	if !selected.IsValid() {
 		return Prefix{}, errRoutes
 	}
-	return ad, nil
+	for _, r := range table {
+		if r.Netif != iface {
+			if p, err := netip.ParsePrefix(r.Destination); err == nil && p.Masked() == selected {
+				return Prefix{}, errRoutes
+			}
+		}
+	}
+	return Prefix{Network: selected, Interface: iface, Observed: now}, nil
 }
 
 // Restrict delegated unicast to 2000::/3 and exclude documentation,

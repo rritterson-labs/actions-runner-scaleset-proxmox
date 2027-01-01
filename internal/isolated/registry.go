@@ -13,7 +13,7 @@ var ErrCapacity = errors.New("worker capacity exhausted")
 
 type Limits struct {
 	Running, Total, Cleanup int
-	Lifetime, PrefixTTL     time.Duration
+	Lifetime, OutageTimeout     time.Duration
 }
 
 type Placement struct {
@@ -75,14 +75,17 @@ type Controller struct {
 	now        func() time.Time
 	cleanup    chan struct{}
 	enabled    bool
-	prefix     Prefix
+	prefix Prefix
+ routes routeMonitor
 }
 
 func New(l Limits, nodes []Placement, client workerClient) (*Controller, error) {
-	if client == nil || len(nodes) == 0 || l.Running < 1 || l.Total < l.Running || l.Cleanup < 1 || l.Cleanup > l.Total || l.Lifetime <= 0 || l.PrefixTTL <= 0 {
+	if client == nil || len(nodes) == 0 || l.Running < 1 || l.Total < l.Running || l.Cleanup < 1 || l.Cleanup > l.Total || l.Lifetime <= 0 || l.OutageTimeout < 0 {
 		return nil, ErrBlocked
 	}
-	seen := map[string]bool{}
+	if l.OutageTimeout==0 { l.OutageTimeout=DefaultOutageTimeout }
+ if l.OutageTimeout<=routeInterval {return nil,ErrBlocked}
+ seen := map[string]bool{}
 	for _, n := range nodes {
 		p := n.Profile
 		if !validVNet(p.VNet) || !p.Platform.valid() || seen[p.Node] || n.Capacity < 1 || n.Template < 100 || n.Template > 999999999 || n.Template >= p.FirstID && n.Template <= p.LastID {
@@ -93,7 +96,7 @@ func New(l Limits, nodes []Placement, client workerClient) (*Controller, error) 
 			return nil, err
 		}
 		first := nodes[0].Profile
-		if first.Subnet != p.Subnet || first.Offset != p.Offset || first.FirstID != p.FirstID || first.LastID != p.LastID {
+		if !label.MatchString(p.Interface) || first.Interface!=p.Interface || first.Subnet != p.Subnet || first.Offset != p.Offset || first.FirstID != p.FirstID || first.LastID != p.LastID {
 			return nil, ErrBlocked
 		}
 	}
@@ -117,9 +120,11 @@ func (c *Controller) Release(ctx context.Context) error {
 	defer c.allocate.Unlock()
 	c.gate.Lock()
 	defer c.gate.Unlock()
+ c.routes.read.Lock()
+ defer c.routes.read.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.enabled {
+	if c.enabled || c.routes.users!=0 {
 		return ErrBlocked
 	}
 	for _, w := range c.slots {
@@ -130,12 +135,13 @@ func (c *Controller) Release(ctx context.Context) error {
 	if _, err := c.Startup(ctx); err != nil {
 		return err
 	}
-	p, err := c.client.prefix(ctx)
-	if err != nil || !p.Valid(c.now(), c.limits.PrefixTTL) || ctx.Err() != nil {
+	p, err := c.readRoute(ctx)
+	if err != nil || !p.Valid(c.now(), routeMaxAge) || ctx.Err() != nil {
 		return ErrBlocked
 	}
 	clear(c.slots)
 	c.prefix = p
+ c.routes.failed=false
 	c.enabled = true
 	return nil
 }
@@ -143,7 +149,7 @@ func (c *Controller) Release(ctx context.Context) error {
 func (c *Controller) Desired(demand int) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.enabled {
+	if !c.currentLocked(c.prefix) {
 		return 0
 	}
 	return min(max(demand, 0), c.limits.Running)
@@ -171,9 +177,9 @@ func (c *Controller) Reserve(ctx context.Context, job WorkflowClass) (Record, er
 		counts[w.placement.Profile.Node]++
 	}
 	c.mu.Unlock()
-	prefix, err := c.client.prefix(ctx)
+	prefix, err := c.refresh(ctx)
 	c.mu.Lock()
-	if !c.enabled || err != nil || !c.current(prefix) {
+	if !c.enabled || err != nil || !c.currentLocked(prefix) {
 		return Record{}, ErrBlocked
 	}
 	for _, n := range c.placements {
@@ -185,7 +191,7 @@ func (c *Controller) Reserve(ctx context.Context, job WorkflowClass) (Record, er
 			if c.slots[id] != nil {
 				continue
 			}
-			b, err := NewBinding(p, id, prefix, c.now(), c.limits.PrefixTTL)
+			b, err := NewBinding(p, id, prefix, c.now(), routeMaxAge)
 			if err != nil {
 				return Record{}, err
 			}
@@ -199,7 +205,7 @@ func (c *Controller) Reserve(ctx context.Context, job WorkflowClass) (Record, er
 				continue
 			}
 			now := c.now()
-			if ctx.Err() != nil || !prefix.Valid(now, c.limits.PrefixTTL) {
+			if ctx.Err() != nil || !c.currentLocked(prefix) {
 				return Record{}, ErrBlocked
 			}
 			r := Record{Binding: b, Template: n.Template, Prefix: prefix, Created: now, Expires: now.Add(c.limits.Lifetime), Stage: "reserved", Class: job, Live: live}
@@ -213,10 +219,6 @@ func (c *Controller) Reserve(ctx context.Context, job WorkflowClass) (Record, er
 		}
 	}
 	return Record{}, ErrCapacity
-}
-
-func (c *Controller) current(p Prefix) bool {
-	return p.Valid(c.now(), c.limits.PrefixTTL) && p.Network == c.prefix.Network && p.Revision == c.prefix.Revision && !p.Observed.Before(c.prefix.Observed)
 }
 
 func (c *Controller) lookup(b Binding) *worker {

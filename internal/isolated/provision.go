@@ -30,7 +30,7 @@ func planWorker(r Record, n Placement) (fixedPlan, error) {
 		return fixedPlan{}, ErrBlocked
 	}
 	global, err := EUI64(r.Prefix.Network, mac)
-	if err != nil || b.Global != global || b.Revision != r.Prefix.Revision {
+	if err != nil || b.Global != global || b.Network != r.Prefix.Network || b.Interface != r.Prefix.Interface || b.Interface != p.Interface {
 		return fixedPlan{}, ErrBlocked
 	}
 	local, err := EUI64(linkLocal, mac)

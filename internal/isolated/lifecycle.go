@@ -108,10 +108,8 @@ func (c *Controller) check(ctx context.Context, w *worker, stopped, connected bo
 }
 
 func (c *Controller) valid(ctx context.Context, w *worker) error {
-	p, err := c.client.prefix(ctx)
-	if err != nil || !c.current(p) || p.Observed.Before(w.r.Prefix.Observed) || p.Revision != w.r.Binding.Revision {
-		return errors.New("prefix stale or changed")
-	}
+	p,ok:=c.observation(w)
+ if !ok {return errRoutes}
 	if ctx.Err() != nil || w.ctx.Err() != nil || !c.now().Before(w.r.Expires) {
 		return ErrBlocked
 	}
@@ -127,7 +125,7 @@ func (c *Controller) valid(ctx context.Context, w *worker) error {
 		}
 	}
 	now := c.now()
-	if ctx.Err() != nil || w.ctx.Err() != nil || !now.Before(w.r.Expires) || !p.Valid(now, c.limits.PrefixTTL) {
+	if ctx.Err() != nil || w.ctx.Err() != nil || !now.Before(w.r.Expires) || !c.allowed(w,p) {
 		return ErrBlocked
 	}
 	w.r.Prefix = p
@@ -256,7 +254,8 @@ func (c *Controller) provision(ctx context.Context, w *worker) error {
 	if err = c.check(boot, w, false, false); err != nil {
 		return err
 	}
-	if err = c.task(boot, w, func() (string, error) {
+	if err=c.fresh(boot,w);err!=nil{return err}
+ if err = c.task(boot, w, func() (string, error) {
 		return c.submit(boot, w, func() (string, error) { return c.client.connect(boot, b) })
 	}); err != nil {
 		return err
@@ -292,7 +291,8 @@ func (c *Controller) register(ctx context.Context, w *worker) error {
 	}
 	r := &w.r
 	b := r.Binding
-	r.Stage = "minting"
+	if err:=c.fresh(ctx,w);err!=nil{return err}
+ r.Stage = "minting"
 	id, expiry, data, err := c.jobs.mint(ctx, b, r.Class)
 	defer clear(data)
 	r.Registration = id
@@ -300,7 +300,7 @@ func (c *Controller) register(ctx context.Context, w *worker) error {
 		return ErrBlocked
 	}
 	q, err := c.client.readiness(ctx, b)
-	if err != nil || q.Check(b, r.Boot) != nil || c.check(ctx, w, false, true) != nil || !c.now().Before(expiry) {
+	if err != nil || q.Check(b, r.Boot) != nil || c.check(ctx, w, false, true) != nil || c.fresh(ctx,w)!=nil || !c.now().Before(expiry) {
 		return ErrBlocked
 	}
 	r.Stage = "delivering"
@@ -410,10 +410,11 @@ func (c *Controller) remove(ctx context.Context, w *worker) bool {
 
 // Run owns the generation until completion, cancellation or deadline.
 func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, interval time.Duration) error {
-	if done == nil || interval <= 0 || interval > 30*time.Second || interval >= c.limits.PrefixTTL {
+	if done == nil || interval <= 0 || interval > routeInterval {
 		return ErrBlocked
 	}
-	if err := c.admit(ctx, b); err != nil {
+	defer c.monitor()()
+ if err := c.admit(ctx, b); err != nil {
 		return err
 	}
 	w := c.lookup(b)
@@ -431,7 +432,7 @@ func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, i
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), c.Retire(ctx, b))
 		case <-w.ctx.Done():
-			return ErrBlocked
+			return errors.Join(ErrBlocked,c.Retire(ctx,b))
 		case <-done:
 			return c.Retire(ctx, b)
 		case <-ticker.C:

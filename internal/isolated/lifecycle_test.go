@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+ "net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -250,8 +251,9 @@ func TestNormalRuntime(t *testing.T) {
 				cancel()
 			case "rollover":
 				f.mu.Lock()
-				f.route.Revision = "next"
+				f.route.Network = netip.MustParsePrefix("2600:abcd:43::/64")
 				f.mu.Unlock()
+                c.refresh(ctx)
 			}
 			wg.Wait()
 			if len(f.guests) != 0 || f.stops != 6 || f.deletes != 6 || f.mints != 0 {

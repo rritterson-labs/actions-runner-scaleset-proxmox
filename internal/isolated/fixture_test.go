@@ -11,6 +11,8 @@ import (
 )
 
 type fake struct {
+ reads int
+ clock func() time.Time
 	mu                                               sync.Mutex
 	now                                              time.Time
 	route                                            Prefix
@@ -29,7 +31,7 @@ type fake struct {
 
 func newFake() *fake {
 	now := time.Unix(1700000000, 0)
-	return &fake{now: now, route: Prefix{Network: netip.MustParsePrefix("2600:abcd:42::/64"), Observed: now, Revision: "r1"}, inventoryState: Inventory{Complete: true, DrainKnown: true}, guests: map[int]Guest{}, occupied: map[int]bool{}}
+	return &fake{now: now, route: Prefix{Network: netip.MustParsePrefix("2600:abcd:42::/64"), Observed: now, Interface: "r0"}, inventoryState: Inventory{Complete: true, DrainKnown: true}, guests: map[int]Guest{}, occupied: map[int]bool{}}
 }
 
 func fixture(t *testing.T, n int, live bool) (*Controller, *fake, WorkflowClass) {
@@ -45,7 +47,7 @@ func fixture(t *testing.T, n int, live bool) (*Controller, *fake, WorkflowClass)
 	f.authorized = j
 	f.audits = make(map[int64]Assignment)
 	f.actual = Assignment{Class: j, Run: 12, JobID: 23, Attempt: 1}
-	c, err := New(Limits{n, n, min(2, n), time.Hour, time.Minute}, []Placement{{p, 900, n, true}}, f)
+	c, err := New(Limits{n, n, min(2, n), time.Hour, DefaultOutageTimeout}, []Placement{{p, 900, n, true}}, f)
 	must(t, err)
 	c.now = func() time.Time { return f.now }
 	if live {
@@ -67,10 +69,13 @@ func (f *fake) inventory(context.Context) (Inventory, error) {
 func (f *fake) prefix(context.Context) (Prefix, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.fail == "route" {
+	f.reads++
+ if f.fail == "route" {
 		return Prefix{}, ErrBlocked
 	}
-	return f.route, nil
+	p:=f.route
+ if f.clock!=nil { p.Observed=f.clock() } else if f.fail!="stale" { p.Observed=f.now }
+ return p,nil
 }
 func (f *fake) vacant(_ context.Context, b Binding) (bool, error) {
 	f.mu.Lock()
@@ -138,7 +143,7 @@ func (f *fake) startDisconnected(_ context.Context, b Binding) (string, error) {
 	g.Stopped = false
 	f.guests[b.ID] = g
 	if f.fail == "rollover" {
-		f.route.Revision = "r2"
+		f.route.Network = netip.MustParsePrefix("2600:abcd:43::/64")
 	}
 	return "start", nil
 }
@@ -158,6 +163,7 @@ func (f *fake) readiness(_ context.Context, b Binding) (Readiness, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	q := Readiness{b.Generation, b.Image, b.Instance, "boot", b.Sources(), true, true, true, true, true, true}
+ if f.fail=="link-local" { q.Sources[2]="fe80::bad/128" }
 	if f.fail == "address" {
 		q.Sources[1] = "2001:db8::1/128"
 	}
@@ -215,7 +221,7 @@ func (f *fake) absent(_ context.Context, r Record) (bool, error) {
 func (f *fake) mint(_ context.Context, b Binding, j WorkflowClass) (int64, time.Time, []byte, error) {
 	f.mints++
 	if f.fail == "prefix-at-delivery" {
-		f.route.Revision = "r2"
+		f.route.Network = netip.MustParsePrefix("2600:abcd:43::/64")
 	}
 	if f.fail == "mint" {
 		return 0, time.Time{}, nil, ErrBlocked
