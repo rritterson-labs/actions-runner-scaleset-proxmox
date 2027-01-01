@@ -17,6 +17,7 @@ type Port struct {
 	Sources                                                                 [3]string
 }
 
+// Port describes the expected disconnected guest configuration.
 func (b Binding) Port(p Profile) Port {
 	return Port{Network: p.network(), Node: p.Node, Pool: p.Pool, VNet: p.VNet, Group: p.Group, Policy: p.Policy,
 		MAC: b.MAC, Device: "net0", Model: "virtio", Input: "DROP", Output: "DROP", Set: "ipfilter-net0",
@@ -75,7 +76,7 @@ func (n Placement) accepts(t TemplateState) bool {
 		t.NICFirewall && t.Disconnected && !t.HA && !t.OnBoot && !t.Trunk
 }
 
-// All identity fields come from trusted provisioning inventory, never QGA.
+// Guest contains ownership evidence from trusted provisioning inventory.
 type Guest struct {
 	ID, Template                                       int
 	Node, Pool, Generation, Image, SeedRef             string
@@ -187,10 +188,10 @@ func (c *Controller) admit(ctx context.Context, b Binding) error {
 	}
 	run, cancel := context.WithTimeout(ctx, w.r.Expires.Sub(c.now()))
 	defer cancel()
-	stop := context.AfterFunc(w.ctx, cancel)
+	stop := w.onCancel(cancel)
 	defer stop()
 	if err := c.provision(run, w); err != nil {
-		return errors.Join(err, c.cleanupLocked(w))
+		return errors.Join(err, c.cleanupLocked(ctx, w))
 	}
 	return nil
 }
@@ -324,6 +325,7 @@ func (c *Controller) register(ctx context.Context, w *worker) error {
 	return nil
 }
 
+// Retire cancels one generation and reconciles its owned resources.
 func (c *Controller) Retire(ctx context.Context, b Binding) error {
 	w := c.lookup(b)
 	if w == nil {
@@ -338,14 +340,14 @@ func (c *Controller) Retire(ctx context.Context, b Binding) error {
 	if w.r.Stage == "quarantined" {
 		return ErrBlocked
 	}
-	return c.cleanupLocked(w)
+	return c.cleanupLocked(ctx, w)
 }
 
-func (c *Controller) cleanupLocked(w *worker) error {
+func (c *Controller) cleanupLocked(parent context.Context, w *worker) error {
 	w.cancel(nil)
 	r := &w.r
 	b := r.Binding
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 2*time.Minute)
 	defer cancel()
 	ok := r.Stage == "reserved"
 	if !ok {
@@ -424,7 +426,7 @@ func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, i
 	if done == nil || interval <= 0 || interval > routeInterval {
 		return ErrBlocked
 	}
-	defer c.monitor()()
+	defer c.monitor(ctx)()
 	if err := c.admit(ctx, b); err != nil {
 		return err
 	}
@@ -443,7 +445,7 @@ func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, i
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), c.Retire(ctx, b))
 		case <-w.ctx.Done():
-			if context.Cause(w.ctx) == errRoutes {
+			if w.routeInvalidated() {
 				return errors.Join(errRoutes, c.Retire(ctx, b))
 			}
 			return ErrBlocked
@@ -451,7 +453,7 @@ func (c *Controller) Run(ctx context.Context, b Binding, done <-chan struct{}, i
 			return c.Retire(ctx, b)
 		case <-ticker.C:
 			check, cancel := context.WithTimeout(ctx, interval)
-			stop := context.AfterFunc(w.ctx, cancel)
+			stop := w.onCancel(cancel)
 			w.mu.Lock()
 			err := c.check(check, w, false, true)
 			stop()

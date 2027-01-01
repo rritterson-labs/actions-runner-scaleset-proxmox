@@ -8,14 +8,18 @@ import (
 	"time"
 )
 
+// ErrBlocked means a required admission or ownership check failed.
 var ErrBlocked = errors.New("admission blocked")
+// ErrCapacity means no eligible worker slot is available.
 var ErrCapacity = errors.New("worker capacity exhausted")
 
+// Limits bounds allocation, cleanup and worker lifetime.
 type Limits struct {
 	Running, Total, Cleanup int
 	Lifetime, OutageTimeout time.Duration
 }
 
+// Placement binds an approved template and capacity to a node profile.
 type Placement struct {
 	Profile            Profile
 	Template, Capacity int
@@ -39,6 +43,7 @@ func (i Inventory) clean() error {
 	return nil
 }
 
+// Record tracks a generation without retaining its JIT secret.
 type Record struct {
 	Binding                    Binding
 	Template                   int
@@ -62,6 +67,15 @@ type worker struct {
 	quarantined bool
 }
 
+// A worker can be invalidated independently of the caller's deadline.
+func (w *worker) onCancel(cancel context.CancelFunc) func() bool {
+	return context.AfterFunc(w.ctx, cancel)
+}
+
+func (w *worker) routeInvalidated() bool {
+	return context.Cause(w.ctx) == errRoutes
+}
+
 // Controller has one active process. A new instance always starts drained.
 type Controller struct {
 	allocate   sync.Mutex
@@ -79,6 +93,7 @@ type Controller struct {
 	routes     routeMonitor
 }
 
+// New constructs a drained controller with no registration adapter.
 func New(l Limits, nodes []Placement, client workerClient) (*Controller, error) {
 	if client == nil || len(nodes) == 0 || l.Running < 1 || l.Total < l.Running || l.Cleanup < 1 || l.Cleanup > l.Total || l.Lifetime <= 0 || l.OutageTimeout < 0 {
 		return nil, ErrBlocked
@@ -150,6 +165,7 @@ func (c *Controller) Release(ctx context.Context) error {
 	return nil
 }
 
+// Desired caps aggregate demand while the route and controller are healthy.
 func (c *Controller) Desired(demand int) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -159,6 +175,7 @@ func (c *Controller) Desired(demand int) int {
 	return min(max(demand, 0), c.limits.Running)
 }
 
+// Reserve serializes placement and records a fresh allocation before cloning.
 func (c *Controller) Reserve(ctx context.Context, job WorkflowClass) (Record, error) {
 	// Never serialize a worker's containment behind network inventory.
 	// Release takes allocate too, so a drain cannot be missed during I/O.

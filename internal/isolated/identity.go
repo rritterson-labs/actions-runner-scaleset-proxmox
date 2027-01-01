@@ -21,6 +21,7 @@ var linkLocal = netip.MustParsePrefix("fe80::/64")
 var label = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$`)
 var digest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
+// Profile pins one network, image and resource pool for a placement.
 type Profile struct {
 	Platform                                     Platform
 	Egress                                       Egress
@@ -33,6 +34,7 @@ type Profile struct {
 	NDP                                          *bool
 }
 
+// Address maps an authorized VMID to its reserved IPv4 address.
 func (p Profile) Address(id int) (netip.Addr, error) {
 	if !p.Subnet.Addr().Is4() || p.Subnet.Bits() != 24 || p.Subnet != p.Subnet.Masked() ||
 		!p.Subnet.Contains(p.Gateway) || p.FirstHost < 1 || p.LastHost > 254 ||
@@ -46,10 +48,15 @@ func (p Profile) Address(id int) (netip.Addr, error) {
 		return netip.Addr{}, errors.New("gateway conflict")
 	}
 	a := p.Subnet.Addr().As4()
-	a[3] = byte(id - p.Offset)
+	host := id - p.Offset
+	if host < 1 || host > 254 {
+		return netip.Addr{}, errors.New("invalid host octet")
+	}
+	a[3] = byte(host)
 	return netip.AddrFrom4(a), nil
 }
 
+// Slot checks the inverse mapping for a worker address.
 func (p Profile) Slot(ip netip.Addr) (int, error) {
 	if !ip.Is4() {
 		return 0, errors.New("IPv4 required")
@@ -61,18 +68,21 @@ func (p Profile) Slot(ip netip.Addr) (int, error) {
 	return id, nil
 }
 
+// Prefix records one connected route observed on the configured interface.
 type Prefix struct {
 	Network   netip.Prefix
 	Observed  time.Time
 	Interface string
 }
 
+// Valid checks the route scope and age against the supplied budget.
 func (p Prefix) Valid(now time.Time, ttl time.Duration) bool {
 	return p.Network.Bits() == 64 && p.Network == p.Network.Masked() &&
 		usableGlobal(p.Network.Addr()) &&
 		!p.Observed.IsZero() && !now.Before(p.Observed) && now.Sub(p.Observed) < ttl && label.MatchString(p.Interface)
 }
 
+// EUI64 derives a modified EUI-64 address on a /64 network.
 func EUI64(prefix netip.Prefix, mac net.HardwareAddr) (netip.Addr, error) {
 	if !prefix.Addr().Is6() || prefix.Bits() != 64 || prefix != prefix.Masked() ||
 		len(mac) != 6 || mac[0]&1 != 0 || slices.Equal(mac, make([]byte, 6)) {
@@ -83,6 +93,7 @@ func EUI64(prefix netip.Prefix, mac net.HardwareAddr) (netip.Addr, error) {
 	return netip.AddrFrom16(a), nil
 }
 
+// Binding identifies one allocation generation and its network identities.
 type Binding struct {
 	Network                                                           netip.Prefix
 	ProfileHash                                                       string
@@ -91,6 +102,7 @@ type Binding struct {
 	V4, Global, Local                                                 netip.Addr
 }
 
+// NewBinding generates fresh identities for one validated allocation.
 func NewBinding(p Profile, id int, prefix Prefix, now time.Time, ttl time.Duration) (Binding, error) {
 	ip, err := p.Address(id)
 	if err != nil || prefix.Interface != p.Interface || !prefix.Valid(now, ttl) || !validVNet(p.VNet) || p.NDP == nil ||
@@ -127,6 +139,7 @@ func NewBinding(p Profile, id int, prefix Prefix, now time.Time, ttl time.Durati
 		Policy: p.Policy, Image: p.Image, Interface: prefix.Interface, Network: prefix.Network, V4: ip, Global: global, Local: local}, err
 }
 
+// Sources returns the exact host prefixes allowed on the worker port.
 func (b Binding) Sources() [3]string {
 	return [3]string{b.V4.String() + "/32", b.Global.String() + "/128", b.Local.String() + "/128"}
 }
@@ -134,7 +147,7 @@ func (b Binding) Sources() [3]string {
 func (b Binding) seeds(p Profile) (string, map[string]string) {
 	prefix := b.Runner + "-"
 	ref := p.Storage + ":snippets/" + prefix
-	var dns []string
+	dns := make([]string, 0, len(p.DNS))
 	for _, a := range p.DNS {
 		dns = append(dns, a.String())
 	}

@@ -7,8 +7,9 @@ import (
 )
 
 const (
-	routeInterval        = 30 * time.Second
-	routeMaxAge          = routeInterval + 5*time.Second
+	routeInterval = 30 * time.Second
+	routeMaxAge   = routeInterval + 5*time.Second
+	// DefaultOutageTimeout bounds operation since the last valid route.
 	DefaultOutageTimeout = 300 * time.Second
 )
 
@@ -128,12 +129,12 @@ func (c *Controller) armExpiryLocked() {
 
 // Each Run joins one shared loop, including during disconnected boot.
 // Per-worker health checks consume the snapshot without polling the API.
-func (c *Controller) monitor() func() {
+func (c *Controller) monitor(parent context.Context) func() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.routes.users++
 	if c.routes.users == 1 {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 		c.routes.stop = cancel
 		c.armExpiryLocked()
 		go func() {
@@ -144,7 +145,8 @@ func (c *Controller) monitor() func() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					c.refresh(ctx)
+					// refresh publishes failures and enforces the outage deadline.
+					_, _ = c.refresh(ctx)
 				}
 			}
 		}()

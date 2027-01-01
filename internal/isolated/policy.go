@@ -9,6 +9,7 @@ import (
 	"strings"
 )
 
+// Egress specifies the dependencies for inert or live readiness checks.
 type Egress struct {
 	Lookup, Proxy, Trust string
 	Checks               []string
@@ -66,12 +67,14 @@ func (r Record) Render(p Profile) (string, map[string]string, error) {
 	return ref, files, nil
 }
 
+// Readiness holds guest diagnostics for a single boot.
 type Readiness struct {
 	Generation, Image, Instance, Boot                                    string
 	Sources                                                              [3]string
 	CloudInit, DNS, Time, Account, NoInfrastructureAccess, PristineInbox bool
 }
 
+// Check validates guest state against the expected generation and boot.
 func (q Readiness) Check(b Binding, boot string) error {
 	switch {
 	case q.Generation != b.Generation || q.Image != b.Image || q.Instance != b.Instance || q.Boot == "" || q.Boot != boot:

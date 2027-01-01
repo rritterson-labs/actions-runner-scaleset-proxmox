@@ -40,7 +40,7 @@ func ReadPrefix(ctx context.Context, origin, iface, key, secret string) (Prefix,
 	if err != nil {
 		return Prefix{}, errRoutes
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK || res.Header.Get("Age") != "" {
 		return Prefix{}, errRoutes
 	}

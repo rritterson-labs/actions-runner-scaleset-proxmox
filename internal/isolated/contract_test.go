@@ -274,3 +274,11 @@ func TestRefreshBudget(t *testing.T) {
 	}
 	must(t, c.Run(t.Context(), r.Binding, done, 30*time.Second))
 }
+
+func TestRejectInvalidRouteOrigin(t *testing.T) {
+	for _, origin := range []string{"http://router.example", "https://router.example/path", "https://router.example?query=1"} {
+		if _, err := ReadPrefix(t.Context(), origin, "r0", "fixture", "fixture"); err == nil {
+			t.Fatal("invalid diagnostics origin accepted")
+		}
+	}
+}
