@@ -4,6 +4,8 @@ package isolated
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -76,6 +78,7 @@ func EUI64(prefix netip.Prefix, mac net.HardwareAddr) (netip.Addr,error) {
 }
 
 type Binding struct {
+	ProfileHash string
 	ID int
 	Generation, Instance, MAC, Runner, Node, Policy, Image, Revision string
 	V4, Global, Local netip.Addr
@@ -104,7 +107,7 @@ func NewBinding(p Profile,id int,prefix Prefix,now time.Time,ttl time.Duration) 
 	global,err:=EUI64(prefix.Network,m)
 	if err!=nil { return Binding{},err }
 	local,err:=EUI64(netip.MustParsePrefix("fe80::/64"),m)
-	return Binding{ID:id,Generation:g,Instance:"iid-isolated-"+hex.EncodeToString(raw[22:]),
+	return Binding{ProfileHash:p.hash(),ID:id,Generation:g,Instance:"iid-isolated-"+hex.EncodeToString(raw[22:]),
 		MAC:m.String(),Runner:fmt.Sprintf("worker-%d-%s",id,g),Node:p.Node,
 		Policy:p.Policy,Image:p.Image,Revision:prefix.Revision,V4:ip,Global:global,Local:local},err
 }
@@ -160,4 +163,10 @@ write_files:
 	return "user="+ref+"user.yaml,network="+ref+"network.yaml,meta="+ref+"meta.yaml",map[string]string{
 		prefix+"user.yaml":user,prefix+"network.yaml":network,prefix+"meta.yaml":"instance-id: "+b.Instance+"\n",
 	}
+}
+
+func (p Profile) hash() string {
+	raw,err:=json.Marshal(p)
+	if err!=nil { return "" }
+	return fmt.Sprintf("%x",sha256.Sum256(raw))
 }

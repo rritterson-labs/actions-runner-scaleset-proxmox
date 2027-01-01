@@ -17,7 +17,7 @@ type Change struct {
 // must be reconciled under independent ownership before calling this planner.
 func (r Record) FirewallPlan(p Profile,stopped,disconnected,empty bool,observedPolicy string)([]Change,error) {
 	b:=r.Binding
-	if !stopped || !disconnected || !empty || p.NDP==nil || !label.MatchString(p.Node) ||
+	if b.ProfileHash!=p.hash() || !stopped || !disconnected || !empty || p.NDP==nil || !label.MatchString(p.Node) ||
 		!label.MatchString(p.Group) || b.Node!=p.Node || observedPolicy!=b.Policy || b.Policy!=p.Policy ||
 		!digest.MatchString(b.Policy) || b.Generation=="" { return nil,ErrBlocked }
 	ip,err:=p.Address(b.ID)

@@ -167,8 +167,6 @@ func TestAdmission(t *testing.T) {
 		"policy":func(v *Evidence){v.Port.Policy="changed"},
 		"authority":func(v *Evidence){v.Independent=false},
 		"transition":func(v *Evidence){v.Continuous=false},
-	v.Boot="boot"
-	v.Readiness=Readiness{r.Binding.Generation,r.Binding.Image,r.Binding.Instance,v.Boot,r.Binding.Sources(),true,true,true,true,true,true}
 		"early link":func(v *Evidence){v.Port.Connected=true},
 		"prefix":func(v *Evidence){v.Prefix.Revision="changed"},
 		"repository":func(v *Evidence){v.Job.Repository="other"},

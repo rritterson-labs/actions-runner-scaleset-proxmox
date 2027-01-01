@@ -97,6 +97,7 @@ func (e Engine) Reserve(ctx context.Context,id int,prefix Prefix,job Job) (Recor
 }
 
 func (e Engine) verify(ctx context.Context,r Record,phase string) error {
+	if r.Binding.ProfileHash=="" || e.Profile.hash()!=r.Binding.ProfileHash { return errors.New("profile drift") }
 	v,err:=e.Authority.Observe(ctx,r)
 	now:=e.Now()
 	if err!=nil || !v.Independent || v.Binding!=r.Binding ||
@@ -108,7 +109,11 @@ func (e Engine) verify(ctx context.Context,r Record,phase string) error {
 	if r.Live && (!v.LiveEgress || !v.Restricted || !v.Eligible || v.Job!=r.Job) {
 		return errors.New("assignment scope not proven")
 	}
-	if phase=="clone-disconnected" || phase=="configure" { return nil }
+	if phase=="clone-disconnected" { return nil }
+	if phase=="configure" {
+		if !v.Stopped || v.Port.Connected || v.Port.NICs!=1 || v.Port.HA || v.Port.OnBoot || v.Port.Trunk {return ErrBlocked}
+		return nil
+	}
 	want:=r.Binding.Port(e.Profile)
 	want.Connected=phase=="ready" || phase=="mint" || phase=="deliver" || phase=="audit" || phase=="monitor"
 	if v.Port!=want { return errors.New("attachment or source binding mismatch") }
@@ -137,6 +142,11 @@ func (e Engine) step(ctx context.Context,r *Record,op string) error {
 		r.Deadline=e.Now().Add(90*time.Second)
 		var cancel context.CancelFunc
 		ctx,cancel=context.WithTimeout(ctx,90*time.Second)
+		defer cancel()
+	}
+	if !r.Deadline.IsZero() && (op=="connect" || op=="ready") {
+		var cancel context.CancelFunc
+		ctx,cancel=context.WithTimeout(ctx,r.Deadline.Sub(e.Now()))
 		defer cancel()
 	}
 	if err:=e.Journal.intent(*r,intent);err!=nil { return err }

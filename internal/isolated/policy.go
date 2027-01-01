@@ -33,7 +33,7 @@ func (p Egress) valid(live bool) bool {
 // operational checks. Proxy credentials, private keys and JIT are forbidden.
 func (r Record) Render(p Profile)(string,map[string]string,error) {
 	b:=r.Binding
-	if !p.Egress.valid(r.Live) || b.Policy!=p.Policy || b.Node!=p.Node || b.Image!=p.Image {
+	if b.ProfileHash!=p.hash() || !p.Egress.valid(r.Live) || b.Policy!=p.Policy || b.Node!=p.Node || b.Image!=p.Image {
 		return "",nil,ErrBlocked
 	}
 	addr,err:=p.Address(b.ID)
