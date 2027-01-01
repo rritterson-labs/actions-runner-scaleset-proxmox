@@ -1859,6 +1859,8 @@ func (c *Config) validateRunnerGeneration() error {
 		return fmt.Errorf("runner_generation requires a dedicated absolute runner_snippet_dir, snippets storage and access VLAN")
 	}
 	switch c.Proxmox.RunnerIsolation {
+	case "isolated":
+		return errors.New("isolated workers require an approved fixed controller build and assignment policy; live transports disabled")
 	case "":
 		if !c.Proxmox.Firewall.Enabled {
 			return errors.New("runner_generation requires the Proxmox firewall unless runner_isolation is explicitly external")
