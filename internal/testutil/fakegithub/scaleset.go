@@ -737,13 +737,18 @@ func (s *Server) PostJobStartedFor(scaleset, runnerName string, runnerID int) er
 // PostJobCompleted enqueues a JobCompleted message. See
 // PostJobStarted for semantics.
 func (s *Server) PostJobCompleted(runnerName string, runnerID int) error {
-	entry := s.onlyEntry("PostJobCompleted")
+	return s.PostJobResult(runnerName, runnerID, "succeeded")
+}
+
+// PostJobResult delivers a terminal event without requiring a real workflow.
+func (s *Server) PostJobResult(runnerName string, runnerID int, result string) error {
+	entry := s.onlyEntry("PostJobResult")
 	return s.postMessage(entry, "JobCompleted", map[string]any{
 		"messageType":     "JobCompleted",
 		"runnerName":      runnerName,
 		"runnerId":        runnerID,
 		"runnerRequestId": int64(runnerID),
-		"result":          "succeeded",
+		"result":          result,
 	})
 }
 

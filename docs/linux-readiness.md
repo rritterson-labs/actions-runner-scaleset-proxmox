@@ -54,3 +54,16 @@ The startup budget is 90 seconds from the start request including any reboots. T
 Failure retires the worker and attempts cleanup of any bound registration. A crash loses the in-memory lease. Startup blocks on incomplete inventory or any occupied slot in the reserved range, including stopped workers. The orphan sweep refuses to destroy untracked guests in this mode. Failed admission goes to disposal even if boot_max_attempts is one. Reconcile work and registrations independently, then remove only confirmed disposable resources before restarting. Check for orphan disks, untagged clones and lingering registrations. Prevent simultaneous controllers or other writers.
 
 Run `go test -race ./...` and `go test -race -tags=e2e ./test/e2e -run 'TestLinuxReadiness|TestGuestDeliveryFailureRetiresWorker'`. The simulators use temporary local files and loopback services. They cannot establish PVE version compatibility, network policy, real registration, job completion or crash cleanup.
+
+### Supervised qualification and recovery
+
+Use one controller, one allocation, one concurrent job, no standby workers and a dedicated VMID range. Check inventory with an account that sees the whole range. Verify the disk listing includes the template base before trusting an empty worker disk list. The cluster resource view can lag a clone. Confirm pool, node and final NIC from independent evidence before treating placement as proven.
+
+1. Pin the reviewed manual smoke workflow and its commit. Check for unrelated demand before starting. Run five times in sequence. Compare MAC, instance ID and boot ID across runs. A harmless guest-local marker must be absent on each fresh disk. Correlate job and worker identities. Check the registration, VM and volumes after each run.
+2. Queue two copies of the same workflow. Check the first destroy task completed before the next clone. Workflow serialization alone cannot prove the allocation cap. Also run the delayed-delete and delayed-task simulations with spare capacity.
+3. Cancel while a guest is starting. Observe removal and check registrations independently. A stopped controller is a separate interruption case. Do not infer cancellation cleanup from manual disposal.
+4. Stop while idle and restart with empty inventory. With an inherited slot, expect readiness to stay unavailable. Reconcile ownership, outstanding work, registrations and disk inventory before removing any resources. If evidence conflicts, leave the guest intact and stop the test.
+
+On graceful shutdown the single-use manager waits for in-flight operations, then tries to retire verified idle workers within the remaining drain budget. Assignment, missing boot identity, uncertain ownership or a deadline can still require manual reconciliation. After stopping, check for retained seeds and match their content and instance ID before any manual removal. Never remove the storage marker or a shared template.
+
+Run `go test -race -tags=e2e -timeout=10m ./test/e2e -run 'TestLinuxReadiness|TestLinuxRecovery|TestWorkerAllocationCeiling'` without short mode for the full 90-second readiness test. Terminal job events and inherited busy workers in these tests are simulated. They do not exercise a live job timeout or a process crash during live work.

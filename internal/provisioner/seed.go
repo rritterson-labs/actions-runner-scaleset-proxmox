@@ -98,18 +98,28 @@ runcmd:
 	}
 }
 
-// Replace a bounded set of nonsecret files per slot, only while stopped.
-// An explicit storage marker prevents writing into a missing mount.
-func (p *pmox) publishSeed(files map[string]string) error {
+// Check the same storage marker for publication and every admission
+// recheck, even if a replacement directory contains matching files.
+func (p *pmox) openSeedDir() (*os.Root, error) {
 	dir, err := os.OpenRoot(p.cfg.RunnerSnippetDir)
+	if err != nil {
+		return nil, err
+	}
+	marker, err := dir.ReadFile(".runner-storage")
+	if err != nil || string(marker) != p.cfg.Storage.Snippets+"\n" {
+		_ = dir.Close()
+		return nil, errors.New("runner snippet storage marker missing or incorrect")
+	}
+	return dir, nil
+}
+
+// Replace a bounded set of nonsecret files per slot, only while stopped.
+func (p *pmox) publishSeed(files map[string]string) error {
+	dir, err := p.openSeedDir()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = dir.Close() }()
-	marker, err := dir.ReadFile(".runner-storage")
-	if err != nil || string(marker) != p.cfg.Storage.Snippets+"\n" {
-		return errors.New("runner snippet storage marker missing or incorrect")
-	}
 	for name, data := range files {
 		tmp := "." + uuid.NewString()
 		if err := dir.WriteFile(tmp, []byte(data), 0600); err != nil {
@@ -174,7 +184,7 @@ func (p *pmox) verifySeed(ctx context.Context, vm *VM) error {
 	if !slices.Equal(actual, expected) {
 		return errors.New("unexpected runner snippet references")
 	}
-	dir, err := os.OpenRoot(p.cfg.RunnerSnippetDir)
+	dir, err := p.openSeedDir()
 	if err != nil {
 		return err
 	}

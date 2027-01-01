@@ -3074,6 +3074,38 @@ func (m *manager) allocateVMID(ctx context.Context, occupied map[int]bool) (int,
 	return 0, errors.New("vmid range exhausted")
 }
 
+// retireIdleOnDrain closes the interval between the last reconcile and
+// a late boot completion. Only a verified guest from this process that
+// never acquired a job can be reclaimed. A concurrent assignment wins
+// the state transition. Never infer ownership from the VMID alone.
+func (m *manager) retireIdleOnDrain() {
+	rows, err := m.store.ListByState(store.StateHot)
+	if err != nil {
+		m.log.Warn("pool: cannot list idle workers during drain", "err", err)
+		return
+	}
+	for _, row := range rows {
+		if m.workerCtx.Err() != nil {
+			return
+		}
+		ok, err := m.store.UpdateStateInIf(row.VMID, []store.State{store.StateHot}, store.StateDestroying,
+			func(v *store.VM) bool {
+				return v.CreatedAt.Equal(row.CreatedAt) && v.Node == row.Node &&
+					v.InstanceID != "" && v.InstanceID == row.InstanceID &&
+					v.BootID != "" && v.BootID == row.BootID && v.RunnerID == 0 && v.JobID == 0
+			}, func(v *store.VM) { v.StateSince = time.Now() })
+		if err != nil {
+			m.log.Warn("pool: cannot claim idle worker during drain", "vmid", row.VMID, "err", err)
+			continue
+		}
+		if ok {
+			// The async queue no longer accepts work. Stay inside the
+			// drain deadline and use the normal ownership-checked destroy.
+			m.destroy(m.workerCtx, row.VMID, row.Node)
+		}
+	}
+}
+
 // drain is invoked when Run's ctx is cancelled. It waits for in-flight
 // operations to finish up to DrainTimeout. On timeout, the worker
 // context is force-cancelled so in-flight Proxmox calls observe
@@ -3111,10 +3143,20 @@ func (m *manager) drain() {
 	done := make(chan struct{})
 	go func() {
 		m.wg.Wait()
+		if m.cfg.RequireFreshBoot && m.workerCtx.Err() == nil {
+			m.retireIdleOnDrain()
+		}
 		close(done)
 	}()
 	select {
 	case <-done:
+		if m.cfg.RequireFreshBoot {
+			rows, err := m.store.List()
+			if err != nil || len(rows) != 0 {
+				m.log.Warn("pool: drain requires external reconciliation", "remaining", len(rows), "err", err)
+				return
+			}
+		}
 		m.log.Info("pool: drain completed cleanly")
 		return
 	case <-time.After(timeout):

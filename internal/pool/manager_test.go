@@ -3964,3 +3964,43 @@ func TestFreshBootRejectsUntrackedSlots(t *testing.T) {
 	_, err := st.Get(12345)
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
+
+// Reproduce SIGTERM while an unassigned single-use worker is booting.
+// The final readiness report can arrive after the last reconcile tick.
+func TestFreshBootDrainDuringAdmission(t *testing.T) {
+	st := newTestStore(t)
+	fp := &fakeProv{}
+	m := newTestManager(t, st, fp, Config{RequireFreshBoot: true, DrainTimeout: 5 * time.Second})
+	row := &store.VM{Profile: defaultProfileName, PoolKind: store.PoolKindHot, VMID: 10000, Node: "pve1", State: store.StateBooting, CreatedAt: time.Now()}
+	require.NoError(t, st.Insert(row))
+	m.wg.Add(1)
+	done := make(chan struct{})
+	go func() { m.drain(); close(done) }()
+	require.Eventually(t, func() bool {
+		m.drainMu.Lock()
+		defer m.drainMu.Unlock()
+		return m.draining
+	}, time.Second, time.Millisecond)
+	m.runBootInline(m.workerCtx, &provisioner.VM{VMID: 10000, Node: "pve1", InstanceID: "iid-test", BootID: "boot"}, row)
+	m.wg.Done()
+	<-done
+	require.Equal(t, []int{10000}, fp.destroys)
+	rows, err := st.List()
+	require.NoError(t, err)
+	require.Empty(t, rows)
+}
+
+func TestFreshBootDrainPreservesUncertainLeases(t *testing.T) {
+	st := newTestStore(t)
+	fp := &fakeProv{}
+	m := newTestManager(t, st, fp, Config{RequireFreshBoot: true})
+	for i, state := range []store.State{store.StateAssigned, store.StateRunning, store.StateHot, store.StateBooting} {
+		require.NoError(t, st.Insert(&store.VM{Profile: defaultProfileName, PoolKind: store.PoolKindHot, VMID: 10000 + i, Node: "pve1", State: state, RunnerID: 42, InstanceID: "iid", BootID: "boot"}))
+	}
+	require.NoError(t, st.Insert(&store.VM{Profile: defaultProfileName, PoolKind: store.PoolKindHot, VMID: 10004, Node: "pve1", State: store.StateHot}))
+	m.drain()
+	require.Empty(t, fp.destroys)
+	rows, err := st.List()
+	require.NoError(t, err)
+	require.Len(t, rows, 5)
+}
