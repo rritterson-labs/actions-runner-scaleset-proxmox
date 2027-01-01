@@ -14,6 +14,11 @@ jobs:
           git init -q
           git fetch --depth=1 --no-recurse-submodules "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout FETCH_HEAD -- go.mod internal/isolated
+      - name: Pin the image consumer for the offline fixture
+        run: |
+          git init -q image
+          git -C image fetch --depth=1 --no-recurse-submodules https://github.com/rritterson-labs/proxmox-image-factory.git 31a4150efc9e75a39dfa0c17318eca9464aa8867
+          git -C image checkout FETCH_HEAD -- profiles/runner/ready.py tests/isolated-network.yaml
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -22,9 +27,11 @@ jobs:
         env:
           GOPROXY: 'off'
           GOTOOLCHAIN: local
+          ISOLATED_TEST_OUTPUT: ${{ runner.temp }}
         run: |
           go test -race -count=2 -v ./internal/isolated
           go vet ./internal/isolated
+          PYTHONPATH="$PWD/image" /usr/bin/python3 internal/isolated/image_contract.py
       - name: Report formatting
         if: always()
         run: gofmt -d internal/isolated

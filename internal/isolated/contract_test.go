@@ -265,3 +265,21 @@ func TestFirewallPlan(t *testing.T) {
 	if !r.Binding.EquivalentSources(append(a[:],r.Binding.Local.String())) || r.Binding.EquivalentSources(a[:2]) ||
 		r.Binding.EquivalentSources(append(a[:],"2001:db8::/64")) { t.Fatal("source expansion") }
 }
+
+// Only hosted synthetic fixtures leave the test directory. Never serialize
+// deployment settings or a registration envelope.
+func TestImageContract(t *testing.T) {
+	dir:=os.Getenv("ISOLATED_TEST_OUTPUT")
+	if dir=="" { t.Skip("image consumer check not requested") }
+	for _,mode:=range []string{"inert","live"} {
+		e,f,j:=fixture(t)
+		if mode=="inert" { j=Job{}; e.Profile.Egress=Egress{Lookup:"lookup.example"} }
+		r,err:=e.Reserve(t.Context(),3010,f.prefix,j)
+		must(t,err)
+		_,files,err:=r.Render(e.Profile)
+		must(t,err)
+		for _,kind:=range []string{"user","network","meta"} {
+			must(t,os.WriteFile(dir+"/"+mode+"-"+kind+".yaml",[]byte(files[r.Binding.Runner+"-"+kind+".yaml"]),0600))
+		}
+	}
+}
