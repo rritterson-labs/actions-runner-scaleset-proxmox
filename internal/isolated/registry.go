@@ -10,6 +10,7 @@ import (
 
 // ErrBlocked means a required admission or ownership check failed.
 var ErrBlocked = errors.New("admission blocked")
+
 // ErrCapacity means no eligible worker slot is available.
 var ErrCapacity = errors.New("worker capacity exhausted")
 
