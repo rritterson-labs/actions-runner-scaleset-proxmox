@@ -19,6 +19,7 @@ var label = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,62}$`)
 var digest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type Profile struct {
+	Egress Egress
 	Node, Pool, Attachment, Interface, Group, Storage string
 	Subnet netip.Prefix
 	Gateway netip.Addr
@@ -112,7 +113,7 @@ func (b Binding) Sources() [3]string {
 	return [3]string{b.V4.String()+"/32",b.Global.String()+"/128",b.Local.String()+"/128"}
 }
 
-func (b Binding) Seeds(p Profile) (string,map[string]string) {
+func (b Binding) seeds(p Profile) (string,map[string]string) {
 	prefix:=b.Runner+"-"
 	ref:=p.Storage+":snippets/"+prefix
 	var dns []string

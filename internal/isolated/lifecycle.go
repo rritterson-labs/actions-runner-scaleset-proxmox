@@ -60,6 +60,8 @@ func (a Absence) Complete() bool {
 }
 
 type Evidence struct {
+	Boot string
+	Readiness Readiness
 	Binding Binding
 	Prefix Prefix
 	Port Port
@@ -84,6 +86,7 @@ func (e Engine) Reserve(ctx context.Context,id int,prefix Prefix,job Job) (Recor
 	b,err:=NewBinding(e.Profile,id,prefix,e.Now(),e.TTL)
 	if err!=nil { return Record{},err }
 	live:=job!=(Job{})
+	if !e.Profile.Egress.valid(live) { return Record{},ErrBlocked }
 	if live && (job.Repository=="" || job.Workflow=="" || !sha.MatchString(job.SHA) ||
 		job.Attempt!=1 || job.JobID<=0 || job.Run<=0 || !digest.MatchString(job.InputsDigest)) {
 		return Record{},ErrBlocked
@@ -120,6 +123,7 @@ func (e Engine) verify(ctx context.Context,r Record,phase string) error {
 	if phase=="ready" && !now.Before(r.Deadline) { return errors.New("readiness expired") }
 	if phase=="ready" { return nil }
 	if !v.ImageReady { return errors.New("image not ready") }
+	if phase=="mint" || phase=="deliver" || phase=="monitor" && !r.Live { if err:=v.Readiness.Check(r.Binding,v.Boot);err!=nil{return err} }
 	if r.Live && (phase=="audit" || phase=="monitor") && !v.AssignmentVerified { return ErrBlocked }
 	if phase=="deliver" && (r.Registration<=0 || !now.Before(r.Expires)) { return ErrBlocked }
 	return nil
@@ -127,6 +131,7 @@ func (e Engine) verify(ctx context.Context,r Record,phase string) error {
 
 func (e Engine) step(ctx context.Context,r *Record,op string) error {
 	if err:=e.verify(ctx,*r,op);err!=nil { return err }
+	if op=="configure" { if _,_,err:=r.Render(e.Profile);err!=nil{return err} }
 	intent:="intent:"+op
 	if op=="boot-disconnected" {
 		r.Deadline=e.Now().Add(90*time.Second)

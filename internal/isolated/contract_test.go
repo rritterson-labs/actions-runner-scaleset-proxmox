@@ -18,7 +18,7 @@ var ip=netip.MustParseAddr
 
 func profile() Profile {
 	ndp:=true
-	return Profile{Node:"node",Pool:"workers",Attachment:"access",Group:"baseline",Storage:"seeds",
+	return Profile{Egress:Egress{Lookup:"lookup.example",Proxy:"http://proxy.example:3128",Trust:strings.Repeat("d",64),Checks:[]string{"check.example"}},Node:"node",Pool:"workers",Attachment:"access",Group:"baseline",Storage:"seeds",
 		Interface:"r0",Subnet:netip.MustParsePrefix("192.0.2.0/24"),Gateway:ip("192.0.2.1"),
 		FirstID:3010,LastID:3019,FirstHost:10,LastHost:19,Offset:3000,Tag:123,
 		DNS:[]netip.Addr{ip("192.0.2.2"),ip("192.0.2.3")},NTP:[]netip.Addr{ip("192.0.2.4")},
@@ -93,6 +93,8 @@ func (f *fake) Observe(_ context.Context,r Record)(Evidence,error) {
 	v:=Evidence{Binding:r.Binding,Prefix:f.prefix,Port:r.Binding.Port(profile()),ValidUntil:f.now.Add(time.Minute),
 		Independent:true,Stopped:true,ExpiryArmed:f.armed,FirstPacket:true,Continuous:true,Effective:true,
 		Gateway:true,Peers:true,ImageReady:true,LiveEgress:true,Restricted:true,Eligible:true,AssignmentVerified:true,Job:r.Job}
+	v.Boot="boot"
+	v.Readiness=Readiness{r.Binding.Generation,r.Binding.Image,r.Binding.Instance,v.Boot,r.Binding.Sources(),true,true,true,true,true,true}
 	v.Port.Connected=slices.Contains([]string{"connect","ready","mint","deliver","audit"},r.Stage)
 	if f.change!=nil { f.change(r,&v) }
 	return v,nil
@@ -143,8 +145,8 @@ func TestSingleSlot(t *testing.T) {
 	next,err:=e.Reserve(ctx,r.Binding.ID,f.prefix,j)
 	must(t,err)
 	a,b:=r.Binding,next.Binding
-	ra,files:=a.Seeds(e.Profile)
-	rb,_:=b.Seeds(e.Profile)
+	ra,files,err:=r.Render(e.Profile);must(t,err)
+	rb,_,err:=next.Render(e.Profile);must(t,err)
 	if a.MAC==b.MAC || a.Instance==b.Instance || a.Global==b.Global || a.Runner==b.Runner || ra==rb ||
 		e.Retire(ctx,a)==nil || e.Admit(ctx,a)==nil { t.Fatal("stale generation") }
 	network:=files[a.Runner+"-network.yaml"]
@@ -165,6 +167,8 @@ func TestAdmission(t *testing.T) {
 		"policy":func(v *Evidence){v.Port.Policy="changed"},
 		"authority":func(v *Evidence){v.Independent=false},
 		"transition":func(v *Evidence){v.Continuous=false},
+	v.Boot="boot"
+	v.Readiness=Readiness{r.Binding.Generation,r.Binding.Image,r.Binding.Instance,v.Boot,r.Binding.Sources(),true,true,true,true,true,true}
 		"early link":func(v *Evidence){v.Port.Connected=true},
 		"prefix":func(v *Evidence){v.Prefix.Revision="changed"},
 		"repository":func(v *Evidence){v.Job.Repository="other"},
@@ -190,7 +194,7 @@ func TestRecovery(t *testing.T) {
 			e,f,j:=fixture(t)
 			ctx:=t.Context()
 			f.fail,f.missing=fault,fault
-			if fault=="inert" { j=Job{} }
+			if fault=="inert" { j=Job{};e.Profile.Egress=Egress{Lookup:"lookup.example"} }
 			r,err:=e.Reserve(ctx,3010,f.prefix,j)
 			must(t,err)
 			f.change=func(r Record,v *Evidence){
@@ -231,4 +235,35 @@ func TestRecovery(t *testing.T) {
 func (f *fake) tick(elapsed time.Duration) {
 	f.now=f.now.Add(elapsed)
 	if f.armed && !f.now.Before(f.prefix.Observed.Add(time.Minute)) { f.fenced,f.expired=true,true }
+}
+
+func TestPolicyAndReadiness(t *testing.T) {
+	e,f,j:=fixture(t)
+	r,err:=e.Reserve(t.Context(),3010,f.prefix,j)
+	must(t,err)
+	_,files,err:=r.Render(e.Profile)
+	must(t,err)
+	user:=files[r.Binding.Runner+"-user.yaml"]
+	if !strings.Contains(user,"/etc/runner-network.json") || !strings.Contains(user,r.Binding.Global.String()) || !strings.Contains(user,"package_update: false") { t.Fatal("missing contract") }
+	for _,s:=range []string{"","http://user@proxy.example:3128","http://proxy.example:3128/p","http://proxy.example:0"} {
+		p:=e.Profile
+		p.Egress.Proxy=s
+		if _,_,err=r.Render(p);err==nil { t.Fatal("invalid proxy") }
+	}
+	f.change=func(r Record,v *Evidence){ v.Readiness.Sources[1]="2001:db8::1/128" }
+	if err=e.Admit(t.Context(),r.Binding);err==nil || !strings.Contains(err.Error(),"network.sources") || slices.Contains(f.calls,"mint") { t.Fatal("source mismatch") }
+}
+
+func TestFirewallPlan(t *testing.T) {
+	e,f,j:=fixture(t)
+	r,err:=e.Reserve(t.Context(),3010,f.prefix,j)
+	must(t,err)
+	if _,err=r.FirewallPlan(e.Profile,true,true,false,r.Binding.Policy);err==nil { t.Fatal("inherited rules") }
+	ops,err:=r.FirewallPlan(e.Profile,true,true,true,r.Binding.Policy)
+	must(t,err)
+	if len(ops)!=6 || ops[0].Fields["dhcp"]!="0" { t.Fatal("unexpected plan") }
+	for _,op:=range ops { if !strings.HasPrefix(op.Path,"/nodes/node/qemu/3010/firewall/") { t.Fatal(op.Path) } }
+	a:=r.Binding.Sources()
+	if !r.Binding.EquivalentSources(append(a[:],r.Binding.Local.String())) || r.Binding.EquivalentSources(a[:2]) ||
+		r.Binding.EquivalentSources(append(a[:],"2001:db8::/64")) { t.Fatal("source expansion") }
 }
